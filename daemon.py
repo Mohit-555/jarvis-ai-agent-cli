@@ -1033,7 +1033,10 @@ class Daemon:
         if not self.config.get('enable_wake_word'):
             return
         try:
-            from voice.wake_word import WakeWordListener
+            from voice.wake_word import WakeWordListener, is_wake_service_running
+            if is_wake_service_running():
+                logger.info("Wake word listener already active via background service")
+                return
             listener = WakeWordListener(config=self.config)
             listener.start()
             self.services['wake_word'] = listener

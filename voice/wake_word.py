@@ -56,6 +56,25 @@ def _setup_logging(to_stderr: bool = False, level: int = logging.INFO) -> None:
         log.addHandler(logging.NullHandler())
 
 
+def is_wake_service_running() -> bool:
+    """Return True if a standalone wake_word listener process is already running."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    me = os.getpid()
+    for p in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            cmd = p.info.get("cmdline") or []
+            if p.info["pid"] == me:
+                continue
+            if any("voice.wake_word" in c or c.endswith("wake_word.py") for c in cmd) and "--diagnose" not in cmd:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 class WakeWordListener:
     """Background listener for 'Hey / Hello Jarvis'."""
 
@@ -245,7 +264,10 @@ class WakeWordListener:
                 cmd = p.info.get("cmdline") or []
                 if p.info["pid"] == me or any("wake_word" in c for c in cmd):
                     continue
-                is_cli_script = any(c.endswith("cli.py") for c in cmd) and any("jarvis" in c.lower() for c in cmd)
+                is_cli_script = (
+                    any(c.endswith("cli.py") for c in cmd)
+                    or (any(c.endswith("main.py") for c in cmd) and not any(x in cmd for x in ("start", "detect", "setup", "status")))
+                ) and any("jarvis" in c.lower() for c in cmd)
                 is_cli_bin = any(os.path.basename(c) in ("jarvis", "jarvis-cli") for c in cmd)
                 if is_cli_script or is_cli_bin:
                     return True
@@ -323,9 +345,14 @@ class WakeWordListener:
         python_bin = os.path.join(pkg_root, "venv", "bin", "python")
         if not os.path.exists(python_bin):
             python_bin = sys.executable
-        cli_script = os.path.join(pkg_root, "cli.py")
+        entry_script = os.path.join(pkg_root, "main.py")
+        if not os.path.exists(entry_script):
+            entry_script = os.path.join(pkg_root, "cli.py")
         # the printf keeps 'jarvis' in the window title so wmctrl can find it later
-        cmd_str = (f"printf '\\033]0;jarvis\\007'; cd '{pkg_root}' && '{python_bin}' '{cli_script}'; exec bash")
+        cmd_str = (
+            f"printf '\\033]0;jarvis\\007'; cd '{pkg_root}' && "
+            f"JARVIS_WOKEN=1 '{python_bin}' '{entry_script}' cli; exec bash"
+        )
         quiet = dict(env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         launchers = [

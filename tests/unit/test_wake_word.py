@@ -75,6 +75,7 @@ class TestWakeWord(unittest.TestCase):
         args, kwargs = mock_popen.call_args
         self.assertEqual(args[0][0], "gnome-terminal")
         self.assertIn("--title=jarvis", args[0])
+        self.assertIn("main.py", " ".join(args[0]))
 
     @patch.object(WakeWordListener, "_jarvis_cli_running", return_value=True)
     @patch("shutil.which", return_value=None)

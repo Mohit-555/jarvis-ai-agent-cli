@@ -161,12 +161,13 @@ class JarvisCLI:
         self._wake_listener = None
         if self.config.get("enable_wake_word", False):
             try:
-                from voice.wake_word import WakeWordListener
-                self._wake_listener = WakeWordListener(
-                    config=self.config,
-                    on_wake_callback=self._on_wake_callback
-                )
-                self._wake_listener.start()
+                from voice.wake_word import WakeWordListener, is_wake_service_running
+                if not is_wake_service_running():
+                    self._wake_listener = WakeWordListener(
+                        config=self.config,
+                        on_wake_callback=self._on_wake_callback
+                    )
+                    self._wake_listener.start()
             except Exception:
                 pass
 
@@ -521,8 +522,15 @@ class JarvisCLI:
                 self._print_inline("🔇 Wake word listening disabled.", style=P["warn"])
 
             else:
-                active = hasattr(self, "_wake_listener") and self._wake_listener and self._wake_listener.is_alive()
-                st = "[bold green]Active[/bold green]" if active else "[yellow]Inactive[/yellow]"
+                from voice.wake_word import is_wake_service_running
+                in_proc = hasattr(self, "_wake_listener") and self._wake_listener and self._wake_listener.is_alive()
+                bg_svc = is_wake_service_running()
+                if in_proc:
+                    st = "[bold green]Active[/bold green]"
+                elif bg_svc:
+                    st = "[bold green]Active (background service)[/bold green]"
+                else:
+                    st = "[yellow]Inactive[/yellow]"
                 self._print_inline(f"Wake word status: {st} (Trigger: 'Hello Jarvis')", style="cyan")
                 self._print_inline("Usage: /wake on  |  /wake off  |  /wake status", style="dim")
 
@@ -961,6 +969,8 @@ class JarvisCLI:
     def run_interactive(self):
         self.print_banner()
         self._check_first_time_onboarding()
+        if os.environ.get("JARVIS_WOKEN") == "1":
+            self._on_wake_callback()
         try:
             asyncio.run(self._run_async_loop())
         except KeyboardInterrupt:
