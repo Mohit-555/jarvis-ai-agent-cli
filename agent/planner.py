@@ -207,7 +207,7 @@ class Planner:
 
         # 3. Check for numeric reference follow-up: e.g. "1 song chalao", "number 1 play karo", "pehla gana chalao"
         m_num = re.search(r"\b([1-9])\b", g_clean)
-        is_play_word = any(w in g_clean for w in ("play", "chalao", "chala", "laga", "sunao", "bajao"))
+        is_play_word = bool(re.search(r"\b(play|chalao|chala|laga|sunao|bajao)\b", g_clean))
         if m_num and is_play_word and context:
             num = m_num.group(1)
             m_song = re.search(rf"{num}[\.\s\:\-\)]+[\"\'\“\‘]?([^\"\'\”\’\n\(\–\-]+)", context)
@@ -217,8 +217,18 @@ class Planner:
                     return cand
 
         # 4. Direct song playback triggers:
-        triggers = ("play", "chalao", "chala do", "laga do", "laga dena", "bajao", "sunao")
-        has_trigger = any(tr in g_clean for tr in triggers)
+        # Whole-word match only. A plain substring test made "dis-PLAY", "re-PLAY", "PLAY-list"
+        # look like a music request (e.g. "save it in display" -> play_youtube).
+        trigger_re = r"\b(play|chalao|chala do|laga do|laga dena|bajao|sunao)\b"
+        has_trigger = bool(re.search(trigger_re, g_clean))
+
+        # If the sentence is clearly about files/code and never mentions music, it is not a song request.
+        non_music_action = re.search(
+            r"\b(write|save|create|make|generate|build|implement|script|code|file|files|folder|directory|"
+            r"delete|edit|rename|move|copy|install|document)\b", g_clean)
+        music_word = re.search(r"\b(song|songs|gana|gaana|music|youtube|video|spotify|track)\b", g_clean)
+        if has_trigger and non_music_action and not music_word:
+            has_trigger = False
 
         if has_trigger:
             clean = g

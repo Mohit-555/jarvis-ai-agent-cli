@@ -389,6 +389,7 @@ class AgentExecutor:
                         remaining = [s for s in steps if s.status == "pending"]
                         if not remaining:
                             new_steps = await self.planner.plan(task, f"{context}\nStep result: {str(result.data)[:3000]}")
+                            new_steps = self._novel_steps(steps, new_steps or [])
                             if new_steps and not all(s.tool == "" for s in new_steps):
                                 steps.extend(new_steps)
                                 if is_verbose:
@@ -406,6 +407,7 @@ class AgentExecutor:
                 else:
                     step.status = "success"
                     new_steps = await self.planner.plan(task, f"{context}\nUser answer: {result.data}")
+                    new_steps = self._novel_steps(steps, new_steps or [])
                     if new_steps:
                         steps.extend(new_steps)
                         if is_verbose:
@@ -417,6 +419,21 @@ class AgentExecutor:
             yield f"\nCompleted {len(results)} steps\n\n"
         async for chunk in self._synthesize_answer(task, results, session):
             yield chunk
+
+    @staticmethod
+    def _novel_steps(existing_steps, new_steps):
+        """Drop re-planned steps that repeat a (tool, args) already executed, otherwise a deterministic
+        planner fast-path returns the same step every iteration (e.g. play_youtube x10)."""
+        import json as _json
+
+        def sig(st):
+            try:
+                return (st.tool, _json.dumps(st.args, sort_keys=True, default=str))
+            except Exception:
+                return (st.tool, str(st.args))
+
+        done = {sig(st) for st in existing_steps if st.tool and st.status in ("success", "failed", "in_progress")}
+        return [st for st in new_steps if not (st.tool and sig(st) in done)]
 
     async def _synthesize_answer(
         self, task: str, results: list[ToolResult], session: Session = None
@@ -452,6 +469,8 @@ class AgentExecutor:
             f"You are Jarvis, a personal AI assistant.\n"
             f"Answer the user's request directly, concisely, and naturally using the tool results below.\n"
             f"Do NOT mention internal tool names (like run_python, shell_exec) or steps unless the user explicitly asked for code or commands.\n"
+            f"STRICT HONESTY: only state that something was done (file written, saved, created, sent...) if the tool results below actually show it. "
+            f"If the tool results do not accomplish what the user asked (wrong tool ran, nothing was saved), say so plainly and offer the correct next step. Never invent paths, files or outcomes.\n"
             f"Do NOT wrap words, phrases, or names in markdown bold asterisks (**like this**) in conversational sentences. Use clean plain text.\n"
             f"{user_directive}"
             f"Match the language of the user (e.g. Hindi, Hinglish, or English).\n\n"
@@ -526,6 +545,8 @@ class AgentExecutor:
         prompt += f"\n\n# System Environment & Workspace Guidelines\n"
         prompt += f"- Current Working Directory: {cwd}\n"
         prompt += f"- User Home Directory: {home}\n"
+        prompt += f"- Jarvis Source Code Directory (where Jarvis's own code lives): {os.path.dirname(os.path.dirname(os.path.abspath(__file__)))}\n"
+        prompt += "- If asked where your code/files are, answer ONLY from the paths listed here; never guess a location. If unsure, use scan_project / list_directory to check.\n"
         prompt += f"- Jarvis Internal User Data Directory: {jarvis_home} (stores internal Jarvis logs, configs, databases, and session profiles). NEVER treat this directory or Jarvis agent source files as the user's application project!\n"
         prompt += "\n# AI Coding Agent Behavior & Protocol\n"
         prompt += "- Purpose Explanation: Whenever you need to inspect files or directories, ALWAYS explain the exact purpose before taking action (e.g. 'I am inspecting your project structure to understand existing modules and locate the optimal place for your function').\n"
