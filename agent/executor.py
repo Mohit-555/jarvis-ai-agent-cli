@@ -116,6 +116,7 @@ class AgentExecutor:
             return await self._direct_llm(task)
 
         results = []
+        step_outputs: dict[str, str] = {}
         for iteration in range(self.max_iterations):
             remaining = [s for s in steps if s.status == "pending"]
             if not remaining:
@@ -126,13 +127,14 @@ class AgentExecutor:
                 for dep in s.depends_on
             )]
             if not ready:
-                ready = remaining[:1]
+                break
 
             for step in ready:
                 step.status = "in_progress"
                 event_bus.emit(EVENTS["AGENT_STEP"], step=step.id, description=step.description, session_id=session_id)
 
                 if step.tool:
+                    self._resolve_step_args(step, step_outputs)
                     if not self.permission_guard.is_allowed(step.tool):
                         result = ToolResult(success=False, error=f"Tool execution for '{step.tool}' is denied by policy.", tool_name=step.tool)
                         step.status = "failed"
@@ -153,20 +155,24 @@ class AgentExecutor:
                     diagnosis = self.reflector.reflect(str(e), context)
                     fix = self.reflector.suggest_fix(str(e))
                     new_steps = await self.planner.replan(step, f"{diagnosis} {fix}")
+                    new_steps = self._novel_steps(steps, new_steps or [])
                     if new_steps:
                         steps.extend(new_steps)
-                    results.append(result)
+                    results.append(ToolResult(success=False, error=str(e), tool_name=step.tool))
                     continue
                 except Exception as e:
                     event_bus.emit(EVENTS["AGENT_ERROR"], error=str(e), session_id=session_id)
                     step.status = "failed"
-                    results.append(result)
+                    results.append(ToolResult(success=False, error=str(e), tool_name=step.tool))
                     continue
 
-                goal_satisfied = await self._check_goal(result, task)
                 step.status = "success" if result.success else "failed"
+                if result.success:
+                    self._record_step_output(step, result, step_outputs)
                 results.append(result)
 
+                has_more_planned = any(s.status == "pending" for s in steps)
+                goal_satisfied = False if has_more_planned else await self._check_goal(result, task)
                 if goal_satisfied:
                     event_bus.emit(EVENTS["AGENT_COMPLETE"], task=task, session_id=session_id)
                     return await self._synthesize_answer_text(task, results, session)
@@ -226,6 +232,7 @@ class AgentExecutor:
             yield f"Planning: {task}\n"
             yield f"Created {len(steps)} steps\n"
         results = []
+        step_outputs: dict[str, str] = {}
 
         READ_ONLY_TOOLS = {"read_file", "web_search", "web_fetch", "list_directory", "scan_project", "db_query", "db_list_tables", "doc_read", "system_info", "clipboard_read", "process_list", "open_app", "screenshot", "get_current_media"}
 
@@ -240,6 +247,9 @@ class AgentExecutor:
                 if all(d.status == "success" for d in deps):
                     ready.append(s)
 
+            if not ready:
+                break
+
             # Batch independent read-only tools for parallel execution
             read_batch = [s for s in ready if s.tool in READ_ONLY_TOOLS]
             write_batch = [s for s in ready if s.tool not in READ_ONLY_TOOLS]
@@ -251,6 +261,7 @@ class AgentExecutor:
                     step.status = "in_progress"
                     event_bus.emit(EVENTS["AGENT_STEP"], step=step.id, description=step.description, tool=step.tool, session_id=session_id)
                     try:
+                        self._resolve_step_args(step, step_outputs)
                         r = self.actor.execute_step(step, self.tools)
                         return step, r
                     except Exception as e:
@@ -259,6 +270,8 @@ class AgentExecutor:
                 read_results = await asyncio.gather(*[run_read_tool(s) for s in read_batch])
                 for step, result in read_results:
                     step.status = "success" if result.success else "failed"
+                    if result.success:
+                        self._record_step_output(step, result, step_outputs)
                     results.append(result)
                     if is_verbose:
                         if result.success:
@@ -266,7 +279,8 @@ class AgentExecutor:
                         else:
                             yield f"  [{step.id}] Error: {result.error}\n"
 
-                    goal_satisfied = await self._check_goal(result, task)
+                    has_more_planned = any(s.status == "pending" for s in steps) or any(s.status == "pending" for s in write_batch)
+                    goal_satisfied = False if has_more_planned else await self._check_goal(result, task)
                     if goal_satisfied:
                         event_bus.emit(EVENTS["AGENT_COMPLETE"], task=task, session_id=session_id)
                         if is_verbose:
@@ -321,6 +335,7 @@ class AgentExecutor:
                     result = ToolResult(success=True, data=answer, tool_name="ask_user")
                 else:
                     if step.tool:
+                        self._resolve_step_args(step, step_outputs)
                         if not self.permission_guard.is_allowed(step.tool):
                             result = ToolResult(success=False, error=f"Tool execution for '{step.tool}' is denied by policy.", tool_name=step.tool)
                             step.status = "failed"
@@ -375,7 +390,10 @@ class AgentExecutor:
                         continue
 
                 if step.tool != "ask_user":
-                    goal_satisfied = await self._check_goal(result, task)
+                    if result.success:
+                        self._record_step_output(step, result, step_outputs)
+                    has_more_planned = any(s.status == "pending" for s in steps)
+                    goal_satisfied = False if has_more_planned else await self._check_goal(result, task)
                     if goal_satisfied:
                         results.append(result)
                         event_bus.emit(EVENTS["AGENT_COMPLETE"], task=task, session_id=session_id)
@@ -419,6 +437,60 @@ class AgentExecutor:
             yield f"\nCompleted {len(results)} steps\n\n"
         async for chunk in self._synthesize_answer(task, results, session):
             yield chunk
+
+    @staticmethod
+    def _record_step_output(step: Step, result: ToolResult, step_outputs: dict):
+        """Record successful step output for downstream variable interpolation."""
+        if not result or not result.success or result.data is None:
+            return
+        val = str(result.data).strip()
+        if not val:
+            return
+        step_outputs[str(step.id)] = val
+        step_outputs["last_output"] = val
+        if step.tool in ("screenshot", "screen_capture"):
+            step_outputs["last_screenshot"] = val
+
+    @staticmethod
+    def _resolve_step_args(step: Step, step_outputs: dict):
+        """Resolve {{step_N.output}}, {{last_screenshot}}, etc. inside step.args before execution."""
+        if not isinstance(step.args, dict) or not step_outputs:
+            return
+
+        def _subst(value):
+            if isinstance(value, str):
+                out = value
+                for m in re.finditer(r"\{\{\s*(?:step_)?([A-Za-z0-9_-]+)(?:\.output)?\s*\}\}", out):
+                    key = m.group(1)
+                    if key in step_outputs:
+                        out = out.replace(m.group(0), step_outputs[key])
+                for token_name in ("last_screenshot", "last_output"):
+                    if token_name in step_outputs:
+                        out = re.sub(
+                            rf"\{{\{{\s*{token_name}\s*\}}\}}",
+                            step_outputs[token_name],
+                            out,
+                        )
+                return out
+            if isinstance(value, list):
+                return [_subst(v) for v in value]
+            if isinstance(value, dict):
+                return {k: _subst(v) for k, v in value.items()}
+            return value
+
+        step.args = _subst(step.args)
+
+        # Safety net: if planner guessed a stale/empty path for whatsapp_send_file after a screenshot step
+        if step.tool == "whatsapp_send_file" and "last_screenshot" in step_outputs:
+            fp = str(step.args.get("file_path") or "").strip()
+            is_placeholder = (
+                not fp
+                or "{{" in fp
+                or fp.lower() in ("screenshot", "latest_screenshot", "screenshot.png")
+                or (fp == "/tmp/jarvis_screenshot.png" and not os.path.exists(fp))
+            )
+            if is_placeholder:
+                step.args["file_path"] = step_outputs["last_screenshot"]
 
     @staticmethod
     def _novel_steps(existing_steps, new_steps):
@@ -592,17 +664,12 @@ class AgentExecutor:
         if re.match(r"^(hi|hello|hey|hii|namaste|hlo)\b[\s\w,!-]*\b(jarvis|bro|buddy|friend|bhai)?[\s,!-]*([?]|how are you|kya haal|who are you|kaise ho|what's up|whats up|help me)?\s*$", t):
             return True
 
-        # 3. Questions about agent capabilities (e.g. "do you have ability to see in whatsapp", "can you read emails")
-        if any(p in t for p in ["ability", "can you", "kya tum", "kya aap", "capabilities", "features", "kya kar sakte"]):
-            return True
-
-        # 4. If query mentions phone numbers or tools, require the tool planner
+        # 3. Action & tool keywords that strictly require the tool planner (check BEFORE capability phrases like "can you")
         if re.search(r"\b\d{7,}\b", t):
             return False
         if any(w in t for w in ["whatsapp", "whtsapp", "email", "gmail", "inbox", "calendar", "git", "github", "commit", "push", "pull", "repo", "branch"]):
             return False
 
-        # 3. Action keywords that strictly require the tool planner
         action_keywords = [
             "open ", "launch ", "start app", "close app",
             "run ", "exec ", "execute ", "terminal", "bash", "shell",
@@ -610,10 +677,15 @@ class AgentExecutor:
             "delete file", "remove file", "read file", "list directory", "list files", "ls -",
             "search web", "google ", "web search", "browse ", "fetch url", "download ",
             "screenshot", "kill process", "check cpu", "system status", "set volume",
-            "git ", "commit ", "push ", "pull ", "branch ", "checkout ", "stash "
+            "git ", "commit ", "push ", "pull ", "branch ", "checkout ", "stash ",
+            "send it", "send to ", "capture "
         ]
         if any(k in t for k in action_keywords):
             return False
+
+        # 4. Questions about agent capabilities (e.g. "do you have ability to see in whatsapp", "can you read emails")
+        if any(p in t for p in ["ability", "can you", "kya tum", "kya aap", "capabilities", "features", "kya kar sakte"]):
+            return True
 
         # 4. Pure informational or question queries without filesystem/command instructions
         info_starters = [

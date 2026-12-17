@@ -65,7 +65,7 @@ class Planner:
             "- doc_convert: Convert document between formats (args: {\"src_path\": \"...\", \"dest_path\": \"...\"})\n"
             "- run_python: Execute Python code (args: {\"code\": \"...\"})\n"
             "- system_info: Get system info (no args needed)\n"
-            "- screenshot: Take a screenshot of the current screen (no args needed)\n"
+            "- screenshot: Take a screenshot of the entire screen or a specific window (args optional: {\"window\": \"VS Code\"}). Returns the saved PNG file path.\n"
             "- clipboard_read: Read clipboard\n"
             "- clipboard_write: Write clipboard (args: {\"text\": \"...\"})\n"
             "- process_list: List running processes\n"
@@ -141,6 +141,10 @@ class Planner:
             "- 'view issue X/issue X dikhao' → github_view_issue with issue_number=X\n"
             "- 'close issue X' → github_close_issue with issue_number=X\n"
             "- 'repo info/github repo view/details of repo' → github_repo_view\n"
+            "- 'take a screenshot of X and send it to Y on whatsapp / screenshot X bhejo Y ko' → two steps:\n"
+            "  1 | Capture screenshot of X | screenshot | {\"window\": \"X\"}\n"
+            "  2 | Send screenshot to Y on WhatsApp | whatsapp_send_file | {\"phone\": \"Y\", \"file_path\": \"{{step_1.output}}\"}\n"
+            "- CHAINING OUTPUTS: When a later step uses the file path or output returned by step N, set its argument value to \"{{step_N.output}}\" (e.g. \"{{step_1.output}}\").\n"
             "- 'send message/hii/hello to X on whatsapp' → whatsapp_send with phone='X' (where X can be a name or a number)\n"
             "- 'send document/file/image/photo/pdf X to Y on whatsapp' → whatsapp_send_file with phone='Y', file_path='X', caption='...'\n"
             "- 'whatsapp pe photo/document/image/pdf/file bhejo' → whatsapp_send_file\n"
@@ -307,6 +311,7 @@ class Planner:
 
     def _parse_steps(self, text: str) -> list[Step]:
         import json
+        import re
         steps = []
         for line in text.strip().split("\n"):
             line = line.strip()
@@ -318,10 +323,18 @@ class Planner:
                 description = parts[1]
                 tool = parts[2] if len(parts) > 2 else ""
                 args = {}
+                deps = []
                 if len(parts) > 3:
+                    raw_args = parts[3]
                     try:
-                        args = json.loads(parts[3])
+                        args = json.loads(raw_args)
                     except (json.JSONDecodeError, ValueError):
-                        args = {"input": parts[3]}
-                steps.append(Step(id=step_id, description=description, tool=tool, args=args))
+                        args = {"input": raw_args}
+                    for ref in re.findall(r"\{\{\s*(?:step_)?([A-Za-z0-9_-]+)\.output\s*\}\}", raw_args):
+                        if ref != step_id and ref not in deps:
+                            deps.append(ref)
+                # Ensure sequential screenshot -> whatsapp_send_file dependency if not explicitly named
+                if tool == "whatsapp_send_file" and not deps and steps and steps[-1].tool in ("screenshot", "screen_capture"):
+                    deps.append(steps[-1].id)
+                steps.append(Step(id=step_id, description=description, tool=tool, args=args, depends_on=deps))
         return steps

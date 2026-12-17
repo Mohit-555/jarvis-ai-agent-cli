@@ -158,6 +158,7 @@ class JarvisCLI:
         )
 
         self._setup_keybindings()
+        self._queued_commands = []
         self._wake_listener = None
         if self.config.get("enable_wake_word", False):
             try:
@@ -171,10 +172,22 @@ class JarvisCLI:
             except Exception:
                 pass
 
-    def _on_wake_callback(self):
+    def _on_wake_callback(self, command: str = ""):
         user_name = (self.config.get("user_name") or "").strip()
         greeting = f"Hello {user_name}, I am listening! How can I help you?" if user_name else "Yes, I am listening! How can I help you?"
-        console.print(f"\n🎙️ [bold cyan]Jarvis:[/bold cyan] [bold green]{greeting}[/bold green]")
+        if command:
+            self._queued_commands.append(command)
+            console.print(f"\n🎙️ [bold cyan]You (voice):[/bold cyan] [white]{command}[/white]")
+            try:
+                app = getattr(getattr(self._input, "_session", None), "app", None)
+                if app and app.is_running:
+                    app.exit(result=command)
+                    if self._queued_commands and self._queued_commands[-1] == command:
+                        self._queued_commands.pop()
+            except Exception:
+                pass
+        else:
+            console.print(f"\n🎙️ [bold cyan]Jarvis:[/bold cyan] [bold green]{greeting}[/bold green]")
         try:
             sys.stdout.write("\a")
             sys.stdout.flush()
@@ -238,8 +251,58 @@ class JarvisCLI:
     # ── Prompt ───────────────────────────────────────────────────────────────
 
     async def _ask(self) -> str:
+        if self._queued_commands:
+            return self._queued_commands.pop(0)
+        try:
+            from voice.wake_word import pop_wake_command
+            queued = pop_wake_command()
+            if queued:
+                console.print(f"\n🎙️ [bold cyan]You (voice):[/bold cyan] [white]{queued}[/white]")
+                return queued
+        except Exception:
+            pass
+
         self._input.set_turns(len(self._session.messages) // 2)
-        return await self._input.ask()
+        prompt_task = asyncio.create_task(self._input.ask())
+
+        async def _watch_wake_queue():
+            from voice.wake_word import pop_wake_command
+            while not prompt_task.done():
+                if self._queued_commands:
+                    return self._queued_commands.pop(0)
+                cmd = pop_wake_command()
+                if cmd:
+                    return cmd
+                await asyncio.sleep(0.35)
+            return ""
+
+        watch_task = asyncio.create_task(_watch_wake_queue())
+        done, _ = await asyncio.wait(
+            {prompt_task, watch_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if watch_task in done:
+            voiced = watch_task.result()
+            if voiced:
+                try:
+                    app = getattr(getattr(self._input, "_session", None), "app", None)
+                    if app and app.is_running:
+                        app.exit(result=voiced)
+                except Exception:
+                    pass
+                if not prompt_task.done():
+                    try:
+                        await asyncio.wait_for(prompt_task, timeout=1.0)
+                    except Exception:
+                        prompt_task.cancel()
+                console.print(f"\n🎙️ [bold cyan]You (voice):[/bold cyan] [white]{voiced}[/white]")
+                return voiced
+        watch_task.cancel()
+        try:
+            await watch_task
+        except asyncio.CancelledError:
+            pass
+        return await prompt_task
 
     # ── /slash commands ───────────────────────────────────────────────────────
 
@@ -473,17 +536,24 @@ class JarvisCLI:
             try:
                 from perception.stt.audio_capture import AudioCapture
                 from perception.stt.whisper_engine import WhisperEngine
-                with console.status("[cyan]Recording…[/cyan]", spinner="dots"):
+                with console.status("[cyan]Listening… (speak your command)[/cyan]", spinner="dots"):
                     capture = AudioCapture()
-                    audio = capture.record(duration=5)
-                if audio is not None:
+                    audio = capture.record_utterance(max_seconds=12.0, silence_seconds=1.2)
+                    if audio is None:
+                        audio = capture.record(duration=5)
+                if audio is not None and len(audio) > 0:
+                    model_name = (
+                        self.config.get("wake_word_model")
+                        or self.config.get("stt_model")
+                        or "base"
+                    )
                     with console.status("[cyan]Transcribing…[/cyan]", spinner="dots"):
-                        engine = WhisperEngine(self.config)
+                        engine = WhisperEngine(model_name)
                         text = engine.transcribe_array(audio)
                     if text:
                         self._print_inline(f"You said: {text}", style="dim")
                         return text
-                self._print_inline("Voice input failed", style=P["error"])
+                self._print_inline("Voice input failed (no speech detected)", style=P["error"])
             except Exception as e:
                 self._print_inline(f"Voice not available: {e}", style=P["error"])
 
@@ -963,10 +1033,14 @@ class JarvisCLI:
 
     # ── Main loop ─────────────────────────────────────────────────────────────
 
-    def run_interactive(self):
+    def run_interactive(self, initial_command: str = ""):
         self.print_banner()
         self._check_first_time_onboarding()
-        if os.environ.get("JARVIS_WOKEN") == "1":
+        if initial_command and initial_command.strip():
+            cmd = initial_command.strip()
+            self._queued_commands.append(cmd)
+            console.print(f"\n🎙️ [bold cyan]You (voice):[/bold cyan] [white]{cmd}[/white]")
+        elif os.environ.get("JARVIS_WOKEN") == "1":
             self._on_wake_callback()
         try:
             asyncio.run(self._run_async_loop())

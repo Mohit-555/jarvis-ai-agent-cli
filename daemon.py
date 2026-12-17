@@ -157,9 +157,14 @@ class Daemon:
             })
             tool_defs.append({
                 'name': 'screenshot',
-                'description': 'Take a screenshot of the current screen',
+                'description': 'Take a screenshot of the entire screen or a specific window (e.g. VS Code, Brave, Terminal)',
                 'handler': functools.partial(SystemTool.screenshot, _inst),
-                'parameters': {'type': 'object', 'properties': {}},
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'window': {'type': 'string', 'description': 'Optional target window or app name (e.g. "VS Code")'},
+                    },
+                },
             })
             tool_defs.append({
                 'name': 'list_browser_tabs',

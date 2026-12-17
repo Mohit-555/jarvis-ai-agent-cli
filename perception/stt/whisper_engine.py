@@ -1,43 +1,71 @@
 import os
 import tempfile
+import threading
 
-try:
-    import numpy as np
-    import soundfile as sf
-    _HAS_SOUNDFILE = True
-except Exception:
-    _HAS_SOUNDFILE = False
+import numpy as np
 
 _WHISPER_MODEL = {}
+_MODEL_LOCK = threading.Lock()
 
 
 class WhisperEngine:
     def __init__(self, model_name=None):
-        self.model_name = model_name or "tiny"
+        if isinstance(model_name, dict):
+            model_name = (
+                model_name.get("wake_word_model")
+                or model_name.get("stt_model")
+                or "base"
+            )
+        self.model_name = str(model_name) if model_name else "tiny"
         self._model = None
 
     def _load_model(self):
         if self._model is not None:
             return self._model
-        try:
-            import whisper
-            model = whisper.load_model(self.model_name)
-            self._model = model
-            return model
-        except Exception as e:
-            raise RuntimeError(f"Failed to load whisper model: {e}")
+        with _MODEL_LOCK:
+            if self.model_name in _WHISPER_MODEL:
+                self._model = _WHISPER_MODEL[self.model_name]
+                return self._model
+            try:
+                import whisper
+                model = whisper.load_model(self.model_name)
+                _WHISPER_MODEL[self.model_name] = model
+                self._model = model
+                return model
+            except Exception as e:
+                raise RuntimeError(f"Failed to load whisper model: {e}")
 
-    def transcribe(self, audio_path):
+    def transcribe(self, audio_path, language=None, initial_prompt=None):
         model = self._load_model()
-        import whisper
-        result = model.transcribe(audio_path)
-        return result["text"].strip()
+        result = model.transcribe(
+            audio_path,
+            fp16=False,
+            language=language,
+            initial_prompt=initial_prompt,
+            condition_on_previous_text=False,
+            temperature=0.0,
+        )
+        return (result.get("text") or "").strip()
 
-    def transcribe_array(self, audio_array):
+    def transcribe_array(self, audio_array, language=None, initial_prompt=None):
         model = self._load_model()
-        if not _HAS_SOUNDFILE:
-            import numpy as np
-            audio_array = np.array(audio_array, dtype=np.float32)
-        path = os.path.join(tempfile.gettempdir(), "jarvis_transcribe.wav")
-        sf.write(path, audio_array, 16000)
-        return self.transcribe(path)
+        arr = np.asarray(audio_array)
+        if arr.dtype == np.int16:
+            arr = arr.astype(np.float32) / 32768.0
+        else:
+            arr = arr.astype(np.float32)
+        if arr.ndim > 1:
+            arr = arr.flatten()
+        # Normalize quiet laptop mic recordings gently (max 20x)
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if 0.0 < peak < 0.5:
+            arr = arr * min(0.5 / peak, 20.0)
+        result = model.transcribe(
+            arr,
+            fp16=False,
+            language=language,
+            initial_prompt=initial_prompt,
+            condition_on_previous_text=False,
+            temperature=0.0,
+        )
+        return (result.get("text") or "").strip()

@@ -68,15 +68,9 @@ class WindowManagerTool:
         except Exception as e:
             return f"Error: {e}"
 
-    def screenshot(self):
+    def screenshot(self, window=None):
         try:
-            path = "/tmp/jarvis_window_screenshot.png"
-            if self.system == "Linux":
-                subprocess.run(["import", "-window", "root", path], timeout=10)
-                return path
-            else:
-                return "Screenshot not available on this platform"
-        except FileNotFoundError:
-            return "ImageMagick not installed (install with: sudo apt install imagemagick)"
+            from tools.system import SystemTool
+            return SystemTool().screenshot(window=window)
         except Exception as e:
             return f"Error: {e}"

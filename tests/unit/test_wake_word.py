@@ -9,7 +9,7 @@ from cli import JarvisCLI
 class TestWakeWord(unittest.TestCase):
     def setUp(self):
         self.listener = WakeWordListener(
-            config={"user_name": "Mohit", "enable_wake_word": True},
+            config={"user_name": "Mohit", "enable_wake_word": True, "capture_voice_command": False},
             energy_threshold=300.0
         )
 

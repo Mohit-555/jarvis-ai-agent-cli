@@ -39,6 +39,9 @@ ATTACH_BUTTON_SELECTORS = [
 ]
 
 CAPTION_INPUT_SELECTORS = [
+    'div[contenteditable="true"][aria-label*="Add a caption" i]',
+    'div[contenteditable="true"][aria-placeholder*="Add a caption" i]',
+    'div[role="textbox"][aria-label*="caption" i]',
     'div[contenteditable="true"][aria-label*="caption" i]',
     'div[contenteditable="true"][data-tab="10"]',
     'div[contenteditable="true"][aria-label="Type a message"]',
@@ -47,10 +50,11 @@ CAPTION_INPUT_SELECTORS = [
 ]
 
 MEDIA_SEND_BUTTON_SELECTORS = [
-    'span[data-icon="send"]',
+    'div[aria-label="Send"][role="button"]',
     'button[aria-label="Send"]',
-    'div[aria-label="Send"]',
     'span[data-icon="wds-ic-send-filled"]',
+    'span[data-icon="send"]',
+    'div[aria-label="Send"]',
 ]
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
@@ -255,23 +259,52 @@ def _open_chat_by_search(page, name_or_query: str) -> Optional[str]:
                 continue
         return ""
 
-    target = name_or_query.strip().lower()
-    matched_row = None
+    def _norm_chat(s: str) -> str:
+        return re.sub(r"[\s_\-]+", " ", (s or "").strip().lower()).strip()
+
+    target_raw = name_or_query.strip().lower()
+    target_norm = _norm_chat(name_or_query)
+    target_tokens = [tok for tok in target_norm.split() if tok]
+
+    ignored_headers = {"chats", "messages", "contacts", "groups", "search results"}
+    candidates = []
     for row in result_rows:
         name = _get_row_name(row)
-        if name.lower() == target:
+        if not name or name.strip().lower() in ignored_headers:
+            continue
+        candidates.append((row, name))
+
+    matched_row = None
+    # 1. Exact match (raw or hyphen/space normalized)
+    for row, name in candidates:
+        if name.lower() == target_raw or _norm_chat(name) == target_norm:
             matched_row = row
             break
 
+    # 2. Prefix / substring match
     if not matched_row:
-        for row in result_rows:
-            name = _get_row_name(row)
-            if target in name.lower():
+        for row, name in candidates:
+            n_low = name.lower()
+            n_norm = _norm_chat(name)
+            if target_raw in n_low or target_norm in n_norm:
+                matched_row = row
+                break
+
+    # 3. All-token match (e.g. "nextgen-ai" -> "NextGen AI Team")
+    if not matched_row and target_tokens:
+        for row, name in candidates:
+            n_norm = _norm_chat(name)
+            if all(tok in n_norm for tok in target_tokens):
                 matched_row = row
                 break
 
     if not matched_row:
-        matched_row = result_rows[0]
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        found_preview = ", ".join(repr(n) for _, n in candidates[:5]) or "none"
+        return f"No chat or group matching '{name_or_query}' found in WhatsApp search results (saw: {found_preview})."
 
     try:
         matched_row.click()
@@ -570,9 +603,12 @@ class WhatsAppTool:
                 except Exception as e:
                     return f"Failed to upload file to WhatsApp Web: {e}"
 
+                # Wait for media preview send button before typing caption or sending
+                send_btn = _first_visible(page, MEDIA_SEND_BUTTON_SELECTORS, timeout=10000)
+
                 # Handle optional caption
                 if caption:
-                    caption_box = _first_visible(page, CAPTION_INPUT_SELECTORS, timeout=10000)
+                    caption_box = _first_visible(page, CAPTION_INPUT_SELECTORS, timeout=5000)
                     if caption_box:
                         try:
                             caption_box.click()
@@ -582,13 +618,13 @@ class WhatsAppTool:
                             pass
 
                 # Send file
-                send_btn = _first_visible(page, MEDIA_SEND_BUTTON_SELECTORS, timeout=8000)
+                send_btn = send_btn or _first_visible(page, MEDIA_SEND_BUTTON_SELECTORS, timeout=8000)
                 try:
                     if send_btn:
                         send_btn.click()
                     else:
                         page.keyboard.press("Enter")
-                    page.wait_for_timeout(3000)
+                    page.wait_for_timeout(3500)
                     base_name = os.path.basename(file_path)
                     return f"Sent file '{base_name}' to {number}" + (f" with caption: \"{caption}\"" if caption else "")
                 except Exception as e:

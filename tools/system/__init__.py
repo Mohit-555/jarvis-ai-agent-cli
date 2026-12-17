@@ -289,57 +289,226 @@ class SystemTool:
         url = self._get_youtube_watch_url(clean_q)
         return self.browse_url(url, target_domain="youtube.com")
 
-    def screenshot(self):
-        img_path = "/tmp/jarvis_screenshot.png"
-        import subprocess
-        import os
+    def _system_python(self) -> Optional[str]:
+        """Return system python3 that has PyGObject (Atspi) and dbus bindings."""
+        for candidate in ("/usr/bin/python3", shutil.which("python3")):
+            if candidate and os.path.exists(candidate):
+                return candidate
+        return None
 
-        if os.path.exists(img_path):
+    def _is_valid_png(self, img_path: str) -> bool:
+        """Check file exists, is non-trivial, and isn't a pure-black XWayland blank frame."""
+        if not img_path or not os.path.exists(img_path):
+            return False
+        if os.path.getsize(img_path) < 4096:
+            return False
+        try:
+            from PIL import Image
+            with Image.open(img_path) as im:
+                extrema = im.convert("RGB").getextrema()
+                # Solid black (0, 0) on every channel indicates XWayland-only capture on Wayland
+                if all(lo == 0 and hi == 0 for lo, hi in extrema):
+                    return False
+        except Exception:
+            pass
+        return True
+
+    def _normalize_window_key(self, window: str) -> str:
+        w = (window or "").strip().lower()
+        if any(k in w for k in ("vscode", "vs code", "visual studio code")):
+            return "vscode"
+        if "brave" in w:
+            return "brave"
+        if "chrome" in w:
+            return "chrome"
+        if "terminal" in w or "jarvis" in w:
+            return "terminal"
+        return re.sub(r"[^a-z0-9]+", "_", w).strip("_") or "window"
+
+    def _find_x11_window(self, query: str) -> Optional[dict]:
+        """Find matching X11/XWayland window ID and bbox via wmctrl -lG."""
+        if not shutil.which("wmctrl"):
+            return None
+        env = self._get_session_env()
+        q = query.strip().lower()
+        terms = [q]
+        if "vscode" in q or "vs code" in q:
+            terms.extend(["visual studio code", "code"])
+        try:
+            res = subprocess.run(["wmctrl", "-lG"], capture_output=True, text=True, timeout=3, env=env)
+            if res.returncode == 0:
+                for line in res.stdout.strip().split("\n"):
+                    parts = line.split(None, 7)
+                    if len(parts) >= 8:
+                        wid, _desk, x, y, w, h, _host, title = parts
+                        t_low = title.lower()
+                        if any(t in t_low for t in terms):
+                            return {"id": wid, "title": title, "bbox": [int(x), int(y), int(w), int(h)]}
+        except Exception:
+            pass
+        return None
+
+    def _capture_fullscreen(self, img_path: str, env: dict) -> bool:
+        """Capture full screen using Wayland-safe or X11 tools."""
+        # Strategy 1: GNOME Shell DBus (works on GNOME < 41 or unlocked sessions)
+        if shutil.which("gdbus"):
             try:
-                os.remove(img_path)
+                cmd = [
+                    "gdbus", "call", "--session",
+                    "--dest", "org.gnome.Shell.Screenshot",
+                    "--object-path", "/org/gnome/Shell/Screenshot",
+                    "--method", "org.gnome.Shell.Screenshot.Screenshot",
+                    "true", "false", img_path
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=8, env=env)
+                if res.returncode == 0 and self._is_valid_png(img_path):
+                    return True
             except Exception:
                 pass
 
-        # Strategy 1: GNOME Shell DBus (extremely reliable on Ubuntu GNOME Wayland/X11)
-        try:
-            cmd = [
-                "gdbus", "call", "--session",
-                "--dest", "org.gnome.Shell.Screenshot",
-                "--object-path", "/org/gnome/Shell/Screenshot",
-                "--method", "org.gnome.Shell.Screenshot.Screenshot",
-                "true", "false", img_path
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
-            if res.returncode == 0 and os.path.exists(img_path):
-                return img_path
-        except Exception:
-            pass
+        # Strategy 2: xdg-desktop-portal Screenshot (GNOME 42+ Wayland standard)
+        helper = os.path.join(os.path.dirname(__file__), "wayland_capture.py")
+        sys_py = self._system_python()
+        if sys_py and os.path.exists(helper):
+            try:
+                res = subprocess.run(
+                    [sys_py, helper, "--portal-screenshot", img_path],
+                    capture_output=True, text=True, timeout=18, env=env
+                )
+                if res.returncode == 0 and self._is_valid_png(img_path):
+                    return True
+            except Exception:
+                pass
 
-        # Strategy 2: scrot (classic X11)
-        try:
-            res = subprocess.run(["scrot", "-z", img_path], capture_output=True, text=True, timeout=5)
-            if res.returncode == 0 and os.path.exists(img_path):
-                return img_path
-        except Exception:
-            pass
+        # Strategy 3: gnome-screenshot
+        if shutil.which("gnome-screenshot"):
+            try:
+                res = subprocess.run(["gnome-screenshot", "-f", img_path], capture_output=True, text=True, timeout=6, env=env)
+                if res.returncode == 0 and self._is_valid_png(img_path):
+                    return True
+            except Exception:
+                pass
 
-        # Strategy 3: gnome-screenshot (GNOME utility fallback)
-        try:
-            res = subprocess.run(["gnome-screenshot", "-f", img_path], capture_output=True, text=True, timeout=5)
-            if res.returncode == 0 and os.path.exists(img_path):
-                return img_path
-        except Exception:
-            pass
+        # Strategy 4: scrot (X11; reject blank Wayland frame)
+        if shutil.which("scrot"):
+            try:
+                res = subprocess.run(["scrot", "-z", img_path], capture_output=True, text=True, timeout=5, env=env)
+                if res.returncode == 0 and self._is_valid_png(img_path):
+                    return True
+            except Exception:
+                pass
 
-        # Strategy 4: PyAutoGUI (original fallback)
-        if not _HAS_GUI_TOOLS:
-            return "Screenshot not available (no display)"
-        try:
-            img = pyautogui.screenshot()
-            img.save(img_path)
+        # Strategy 5: ImageMagick import
+        if shutil.which("import"):
+            try:
+                res = subprocess.run(["import", "-window", "root", img_path], capture_output=True, text=True, timeout=8, env=env)
+                if res.returncode == 0 and self._is_valid_png(img_path):
+                    return True
+            except Exception:
+                pass
+
+        # Strategy 6: PyAutoGUI fallback
+        if _HAS_GUI_TOOLS:
+            try:
+                img = pyautogui.screenshot()
+                img.save(img_path)
+                if self._is_valid_png(img_path):
+                    return True
+            except Exception:
+                pass
+
+        return False
+
+    def screenshot(self, window: Optional[str] = None) -> str:
+        """
+        Capture a screenshot of the entire screen or a specific target window (e.g. 'VS Code').
+        Returns the saved PNG file path on success, or raises RuntimeError on failure.
+        """
+        import json
+        import time
+
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        img_path = f"/tmp/jarvis_screenshot_{ts}.png"
+        env = self._get_session_env()
+        target = (window or "").strip()
+
+        if not target:
+            if self._capture_fullscreen(img_path, env):
+                return img_path
+            raise RuntimeError(
+                "Screenshot failed: no working desktop screenshot backend succeeded "
+                "(Wayland GNOME Portal permission may be required)."
+            )
+
+        # Target-window capture flow
+        # 1. X11/XWayland window direct capture (works even if covered)
+        x11_win = self._find_x11_window(target)
+        if x11_win and shutil.which("import"):
+            try:
+                res = subprocess.run(["import", "-window", x11_win["id"], img_path], capture_output=True, text=True, timeout=8, env=env)
+                if res.returncode == 0 and self._is_valid_png(img_path):
+                    return img_path
+            except Exception:
+                pass
+
+        helper = os.path.join(os.path.dirname(__file__), "wayland_capture.py")
+        sys_py = self._system_python()
+
+        # 2. Wayland ScreenCast single-window capture (captures target window cleanly even when covered)
+        if sys_py and os.path.exists(helper):
+            win_key = self._normalize_window_key(target)
+            try:
+                res = subprocess.run(
+                    [sys_py, helper, "--screencast", img_path, "--key", win_key],
+                    capture_output=True, text=True, timeout=30, env=env
+                )
+                if res.returncode == 0 and self._is_valid_png(img_path):
+                    return img_path
+            except Exception:
+                pass
+
+        # 3. Fallback: Focus window if possible, capture full screen, and crop to target bbox
+        bbox = x11_win["bbox"] if x11_win else None
+        if x11_win and shutil.which("wmctrl"):
+            try:
+                subprocess.run(["wmctrl", "-ia", x11_win["id"]], timeout=2, env=env)
+                time.sleep(0.35)
+            except Exception:
+                pass
+
+        if bbox is None and sys_py and os.path.exists(helper):
+            try:
+                res = subprocess.run(
+                    [sys_py, helper, "--find-window", target],
+                    capture_output=True, text=True, timeout=6, env=env
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    info = json.loads(res.stdout.strip())
+                    bbox = info.get("bbox")
+            except Exception:
+                pass
+
+        if self._capture_fullscreen(img_path, env):
+            if bbox and len(bbox) == 4:
+                try:
+                    from PIL import Image
+                    x, y, w, h = [int(v) for v in bbox]
+                    with Image.open(img_path) as im:
+                        iw, ih = im.size
+                        left = max(0, x)
+                        top = max(0, y)
+                        right = min(iw, x + w)
+                        bottom = min(ih, y + h)
+                        if right - left > 40 and bottom - top > 40:
+                            im.crop((left, top, right, bottom)).save(img_path)
+                except Exception:
+                    pass
             return img_path
-        except Exception as e:
-            return f"Screenshot failed. Error: {e}"
+
+        raise RuntimeError(
+            f"Could not capture screenshot of window '{target}'. "
+            "On GNOME Wayland, approve the ScreenCast or Screenshot portal prompt once when asked."
+        )
 
     def type_text(self, text):
         if not _HAS_GUI_TOOLS:

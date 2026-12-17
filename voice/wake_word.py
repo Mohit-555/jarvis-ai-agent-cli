@@ -15,9 +15,12 @@ standalone, so `journalctl --user -u jarvis-wake -f` shows it too).
 import os
 import re
 import sys
+import json
+import shlex
 import time
 import shutil
 import difflib
+import inspect
 import logging
 import threading
 import subprocess
@@ -56,6 +59,51 @@ def _setup_logging(to_stderr: bool = False, level: int = logging.INFO) -> None:
         log.addHandler(logging.NullHandler())
 
 
+WAKE_QUEUE_DIR = Path.home() / ".jarvis" / "wake_queue"
+
+
+def enqueue_wake_command(command: str) -> Optional[Path]:
+    """Atomically queue a spoken command for an already-running Jarvis CLI."""
+    cmd = (command or "").strip()
+    if not cmd:
+        return None
+    try:
+        WAKE_QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+        ts = int(time.time() * 1000)
+        tmp = WAKE_QUEUE_DIR / f".cmd_{ts}_{os.getpid()}.tmp"
+        dest = WAKE_QUEUE_DIR / f"cmd_{ts}_{os.getpid()}.json"
+        tmp.write_text(json.dumps({"command": cmd, "ts": time.time()}), encoding="utf-8")
+        tmp.replace(dest)
+        return dest
+    except Exception:
+        log.exception("Failed to enqueue wake command")
+        return None
+
+
+def pop_wake_command() -> Optional[str]:
+    """Pop the oldest queued spoken command if one exists."""
+    try:
+        if not WAKE_QUEUE_DIR.exists():
+            return None
+        files = sorted(WAKE_QUEUE_DIR.glob("cmd_*.json"))
+        for fpath in files:
+            try:
+                raw = fpath.read_text(encoding="utf-8")
+                fpath.unlink(missing_ok=True)
+                data = json.loads(raw)
+                cmd = (data.get("command") or "").strip()
+                if cmd:
+                    return cmd
+            except Exception:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return None
+
+
 def is_wake_service_running() -> bool:
     """Return True if a standalone wake_word listener process is already running."""
     try:
@@ -81,7 +129,7 @@ class WakeWordListener:
     CHUNK_SEC = 0.1            # audio is processed in 100 ms slices
     PREROLL_CHUNKS = 3         # keep 0.3 s before speech starts so "Hey" isn't clipped
     END_SILENCE_CHUNKS = 6     # 0.6 s of silence ends an utterance
-    MAX_UTTERANCE_CHUNKS = 40  # never buffer more than 4 s
+    MAX_UTTERANCE_CHUNKS = 90  # allow up to 9 s for "Hey Jarvis <full command>"
     MIN_VOICED_CHUNKS = 3      # ignore clicks / bumps shorter than 0.3 s
     COOLDOWN_SEC = 5.0         # ignore wake words right after a trigger
 
@@ -117,6 +165,7 @@ class WakeWordListener:
         self._cached_cmd: Optional[List[str]] = None
         self._muted_until = 0.0
         self._last_trigger = 0.0
+        self._tts_done_event: Optional[threading.Event] = None
 
         _setup_logging()
 
@@ -205,21 +254,23 @@ class WakeWordListener:
                 self._model_retry_at = time.time() + 30
         return self._whisper_model
 
-    def _transcribe(self, audio_int16: np.ndarray) -> str:
+    def _transcribe_float(self, audio: np.ndarray, initial_prompt: Optional[str] = None) -> str:
         model = self._load_whisper_model()
         if model is None:
             return ""
-        audio = audio_int16.astype(np.float32) / 32768.0
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.flatten()
         # Quiet laptop mics: normalise so Whisper gets a healthy signal (cap gain at 20x)
-        peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
         if 0.0 < peak < 0.5:
-            audio = audio * min(0.5 / peak, 20.0)
+            arr = arr * min(0.5 / peak, 20.0)
         # Pass the array directly: no temp wav file and NO ffmpeg dependency.
         result = model.transcribe(
-            audio,
+            arr,
             fp16=False,
             language=self.language,
-            initial_prompt=self.prompt or None,
+            initial_prompt=initial_prompt,
             condition_on_previous_text=False,
             temperature=0.0,
         )
@@ -229,6 +280,62 @@ class WakeWordListener:
             log.debug("ignored likely hallucination: %r", result.get("text"))
             return ""
         return (result.get("text") or "").strip()
+
+    def _transcribe(self, audio_int16: np.ndarray) -> str:
+        return self._transcribe_float(
+            audio_int16.astype(np.float32) / 32768.0,
+            initial_prompt=self.prompt or None,
+        )
+
+    def _extract_inline_command(self, text: str) -> str:
+        """If user spoke 'Hey Jarvis <command>' in one breath, return <command>."""
+        if not text:
+            return ""
+        wake_re = (
+            r"^.*?\b(?:"
+            r"jarvis|jervis|jarvus|jarvas|jarvice|travis|gervais|gervas|jar\s+this|"
+            r"जार्?विस|जर्विस|जारविस"
+            r")\b[,.\s:;!?-]*"
+        )
+        rem = re.sub(wake_re, "", text.strip(), count=1, flags=re.IGNORECASE).strip()
+        if not rem:
+            return ""
+        words = [w for w in re.split(r"\s+", re.sub(r"[^\w\s]", " ", rem)) if w]
+        filler = {"please", "pls", "bro", "buddy", "yes", "yeah", "hello", "hi", "hey"}
+        meaningful = [w for w in words if w.lower() not in filler]
+        if len(meaningful) >= 2 or (len(meaningful) == 1 and len(meaningful[0]) >= 5):
+            return rem
+        return ""
+
+    def _capture_followup_command(self) -> str:
+        """Wait for greeting TTS to finish, then record and transcribe one spoken command."""
+        if self._tts_done_event is not None:
+            self._tts_done_event.wait(timeout=5.0)
+            time.sleep(0.25)
+
+        self._muted_until = time.time() + 14.0
+        try:
+            pkg_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            if pkg_root not in sys.path:
+                sys.path.insert(0, pkg_root)
+            from perception.stt.audio_capture import AudioCapture
+
+            cap = AudioCapture(sample_rate=self.sample_rate)
+            audio = cap.record_utterance(
+                max_seconds=12.0,
+                silence_seconds=1.2,
+                min_energy=self.min_energy,
+            )
+            if audio is None or audio.size == 0:
+                return ""
+            cmd = self._transcribe_float(audio, initial_prompt=None)
+            log.info("follow-up voice command: %r", cmd)
+            return cmd
+        except Exception:
+            log.exception("Failed capturing follow-up voice command")
+            return ""
+        finally:
+            self._muted_until = time.time() + 0.5
 
     # ------------------------------------------------------------- matching
 
@@ -279,18 +386,36 @@ class WakeWordListener:
         name = (self.config.get("user_name") or "").strip()
         return name.split()[0] if name else ""
 
-    def trigger_wake(self):
-        """Wake word heard: focus the Jarvis terminal, or open a new one."""
+    def _invoke_wake_callback(self, command: str):
+        if not self.on_wake_callback:
+            return
+        try:
+            sig = inspect.signature(self.on_wake_callback)
+            if len(sig.parameters) >= 1:
+                self.on_wake_callback(command)
+            else:
+                self.on_wake_callback()
+        except Exception:
+            log.exception("on_wake_callback failed")
+
+    def trigger_wake(self, inline_command: str = ""):
+        """Wake word heard: capture spoken command (if not inline), then deliver to Jarvis CLI."""
         env = self._get_desktop_env()
         first = self._first_name()
         self._last_trigger = time.time()
-        log.info("WAKE WORD DETECTED")
+        log.info("WAKE WORD DETECTED (inline_command=%r)", inline_command)
+
+        command = (inline_command or "").strip()
+        if not command:
+            self.speak_greeting(f"Hello {first}, I am listening" if first else "Yes, I am listening")
+            if self.config.get("capture_voice_command", True):
+                command = self._capture_followup_command()
 
         if self.on_wake_callback:
-            try:
-                self.on_wake_callback()
-            except Exception:
-                log.exception("on_wake_callback failed")
+            self._invoke_wake_callback(command)
+            if inline_command:
+                self.speak_greeting(f"On it, {first}" if first else "On it")
+            return
 
         # 1) X11 / XWayland: focus an existing window with 'jarvis' in its title
         focused = False
@@ -323,24 +448,31 @@ class WakeWordListener:
             except Exception:
                 log.debug("gdbus focus failed", exc_info=True)
 
-        # 3) Not focused. If Jarvis is already running, do NOT spawn another copy.
-        if not focused and self._jarvis_cli_running():
-            log.info("Jarvis CLI already running (window can't be focused on Wayland) - not spawning another")
-            if shutil.which("notify-send"):
-                try:
-                    subprocess.run(["notify-send", "Jarvis", "I'm listening - switch to the Jarvis terminal"],
-                                   timeout=2, env=env)
-                except Exception:
-                    pass
-            focused = True
+        # 3) If Jarvis is already running, enqueue spoken command & do NOT spawn another copy.
+        if self._jarvis_cli_running():
+            if command:
+                enqueue_wake_command(command)
+                log.info("Queued spoken command for running Jarvis CLI: %r", command)
+            elif not focused:
+                log.info("Jarvis CLI already running (window can't be focused on Wayland) - not spawning another")
+                if shutil.which("notify-send"):
+                    try:
+                        subprocess.run(["notify-send", "Jarvis", "I'm listening - switch to the Jarvis terminal"],
+                                       timeout=2, env=env)
+                    except Exception:
+                        pass
+            if inline_command:
+                self.speak_greeting(f"On it, {first}" if first else "On it")
+            return
 
-        # 4) Launch a new terminal running Jarvis
+        # 4) Launch a new terminal running Jarvis (passing spoken command if captured)
         if not focused:
-            self._launch_terminal(env)
+            self._launch_terminal(env, command=command)
 
-        self.speak_greeting(f"Hello {first}, I am listening" if first else "Yes, I am listening")
+        if inline_command:
+            self.speak_greeting(f"On it, {first}" if first else "On it")
 
-    def _launch_terminal(self, env: dict):
+    def _launch_terminal(self, env: dict, command: str = ""):
         pkg_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         python_bin = os.path.join(pkg_root, "venv", "bin", "python")
         if not os.path.exists(python_bin):
@@ -348,10 +480,12 @@ class WakeWordListener:
         entry_script = os.path.join(pkg_root, "main.py")
         if not os.path.exists(entry_script):
             entry_script = os.path.join(pkg_root, "cli.py")
+
+        cmd_flag = f" --command {shlex.quote(command)}" if command else ""
         # the printf keeps 'jarvis' in the window title so wmctrl can find it later
         cmd_str = (
-            f"printf '\\033]0;jarvis\\007'; cd '{pkg_root}' && "
-            f"JARVIS_WOKEN=1 '{python_bin}' '{entry_script}' cli; exec bash"
+            f"printf '\\033]0;jarvis\\007'; cd {shlex.quote(pkg_root)} && "
+            f"JARVIS_WOKEN=1 {shlex.quote(python_bin)} {shlex.quote(entry_script)} cli{cmd_flag}; exec bash"
         )
         quiet = dict(env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -377,33 +511,38 @@ class WakeWordListener:
     def speak_greeting(self, message: str):
         """Speak a short confirmation (in a thread). Mic is muted meanwhile so Jarvis can't hear itself."""
         self._muted_until = time.time() + 4.0
+        done_ev = threading.Event()
+        self._tts_done_event = done_ev
 
         def _speak():
-            if shutil.which("spd-say"):
+            try:
+                if shutil.which("spd-say"):
+                    try:
+                        subprocess.run(["spd-say", "-w", "-y", "en", message], timeout=6)
+                        return
+                    except Exception:
+                        pass
                 try:
-                    subprocess.run(["spd-say", "-w", "-y", "en", message], timeout=6)
+                    import pyttsx3
+                    engine = pyttsx3.init()
+                    engine.say(message)
+                    engine.runAndWait()
                     return
                 except Exception:
                     pass
-            try:
-                import pyttsx3
-                engine = pyttsx3.init()
-                engine.say(message)
-                engine.runAndWait()
-                return
-            except Exception:
-                pass
-            if shutil.which("espeak"):
+                if shutil.which("espeak"):
+                    try:
+                        subprocess.run(["espeak", message], timeout=4)
+                        return
+                    except Exception:
+                        pass
                 try:
-                    subprocess.run(["espeak", message], timeout=4)
-                    return
+                    sys.stdout.write("\a")
+                    sys.stdout.flush()
                 except Exception:
                     pass
-            try:
-                sys.stdout.write("\a")
-                sys.stdout.flush()
-            except Exception:
-                pass
+            finally:
+                done_ev.set()
 
         threading.Thread(target=_speak, daemon=True, name="WakeGreeting").start()
 
@@ -553,7 +692,8 @@ class WakeWordListener:
         matched = self.is_wake_phrase(text)
         log.info("heard: %r  -> %s", text, "WAKE" if matched else "no match")
         if matched and time.time() - self._last_trigger > self.COOLDOWN_SEC:
-            self.trigger_wake()
+            inline_cmd = self._extract_inline_command(text)
+            self.trigger_wake(inline_command=inline_cmd)
 
     # ---------------------------------------------------------- start / stop
 

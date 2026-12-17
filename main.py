@@ -93,7 +93,7 @@ def cmd_cli(args):
 
     from cli import JarvisCLI
     cli = JarvisCLI(daemon=daemon)
-    cli.run_interactive()
+    cli.run_interactive(initial_command=getattr(args, 'command', '') or '')
 
 
 def cmd_once(prompt, args):
@@ -203,6 +203,7 @@ Options:
     parser.add_argument('-y', '--yes', action='store_true', help='Automatically answer yes to prompts')
     parser.add_argument('--power', action='store_true', help='Enable Power Mode (instant tool execution without confirmation)')
     parser.add_argument('--verbose', action='store_true', help='Show detailed planning and tool execution logs')
+    parser.add_argument('--command', default='', help='Initial command to execute on CLI startup')
 
     args = parser.parse_args()
 
