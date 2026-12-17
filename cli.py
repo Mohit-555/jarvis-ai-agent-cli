@@ -174,10 +174,7 @@ class JarvisCLI:
     def _on_wake_callback(self):
         user_name = (self.config.get("user_name") or "").strip()
         greeting = f"Hello {user_name}, I am listening! How can I help you?" if user_name else "Yes, I am listening! How can I help you?"
-        self._print_inline(
-            f"\n🎙️ [bold cyan]Jarvis:[/bold cyan] [bold green]{greeting}[/bold green]",
-            style=P["success"]
-        )
+        console.print(f"\n🎙️ [bold cyan]Jarvis:[/bold cyan] [bold green]{greeting}[/bold green]")
         try:
             sys.stdout.write("\a")
             sys.stdout.flush()
@@ -531,7 +528,7 @@ class JarvisCLI:
                     st = "[bold green]Active (background service)[/bold green]"
                 else:
                     st = "[yellow]Inactive[/yellow]"
-                self._print_inline(f"Wake word status: {st} (Trigger: 'Hello Jarvis')", style="cyan")
+                console.print(f"[cyan]Wake word status:[/cyan] {st} [dim](Trigger: 'Hello Jarvis')[/dim]")
                 self._print_inline("Usage: /wake on  |  /wake off  |  /wake status", style="dim")
 
         elif verb == "/help":
