@@ -80,6 +80,22 @@ class TestVoicePipeline(unittest.TestCase):
         self.assertIn("--command", cmd_joined)
         self.assertIn("screenshot vs code", cmd_joined)
 
+    def test_main_cli_argparse_does_not_collide_command_dest(self):
+        import main as jarvis_main
+        with patch.object(jarvis_main, "cmd_cli") as mock_cmd_cli, \
+             patch("sys.argv", ["jarvis"]):
+            jarvis_main.main()
+            args = mock_cmd_cli.call_args[0][0]
+            self.assertEqual(args.command, ["cli"])
+            self.assertEqual(args.initial_command, "")
+
+        with patch.object(jarvis_main, "cmd_cli") as mock_cmd_cli, \
+             patch("sys.argv", ["jarvis", "cli", "--command", "take screenshot"]):
+            jarvis_main.main()
+            args = mock_cmd_cli.call_args[0][0]
+            self.assertEqual(args.command, ["cli"])
+            self.assertEqual(args.initial_command, "take screenshot")
+
 
 if __name__ == "__main__":
     unittest.main()

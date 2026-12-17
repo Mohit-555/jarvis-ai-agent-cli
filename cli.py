@@ -1036,7 +1036,7 @@ class JarvisCLI:
     def run_interactive(self, initial_command: str = ""):
         self.print_banner()
         self._check_first_time_onboarding()
-        if initial_command and initial_command.strip():
+        if isinstance(initial_command, str) and initial_command.strip():
             cmd = initial_command.strip()
             self._queued_commands.append(cmd)
             console.print(f"\n🎙️ [bold cyan]You (voice):[/bold cyan] [white]{cmd}[/white]")
