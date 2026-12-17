@@ -1,9 +1,15 @@
 """
-voice/wake_word.py  —  Continuous Background Wake Word Listener for Jarvis
+voice/wake_word.py  -  Background "Hey Jarvis" wake-word listener
 
-Listens for "Hello Jarvis", "Hey Jarvis", or "Jarvis" using low-CPU energy VAD
-and Whisper-tiny. Automatically opens or focuses the Jarvis terminal window
-and greets the user.
+Pipeline:  mic (parec / arecord / pw-record)  ->  energy VAD  ->  Whisper  ->
+           fuzzy match on "jarvis"  ->  focus (or launch) the Jarvis terminal.
+
+Run it standalone (this is what the systemd service does):
+    python -m voice.wake_word              # run the listener
+    python -m voice.wake_word --diagnose   # step-by-step self test (start here!)
+
+Everything is logged to ~/.jarvis/logs/wake_word.log (and to stderr when run
+standalone, so `journalctl --user -u jarvis-wake -f` shows it too).
 """
 
 import os
@@ -11,153 +17,260 @@ import re
 import sys
 import time
 import shutil
-import tempfile
+import difflib
+import logging
 import threading
 import subprocess
+from collections import deque
+from pathlib import Path
 from typing import Optional, List, Callable
 
 import numpy as np
-try:
-    import soundfile as sf
-    _HAS_SOUNDFILE = True
-except ImportError:
-    _HAS_SOUNDFILE = False
+
+log = logging.getLogger("jarvis.wake")
+
+
+def _setup_logging(to_stderr: bool = False, level: int = logging.INFO) -> None:
+    if log.handlers:
+        if to_stderr and not any(type(h) is logging.StreamHandler for h in log.handlers):
+            sh = logging.StreamHandler(sys.stderr)
+            sh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            log.addHandler(sh)
+        return
+    log.setLevel(level)
+    log.propagate = False
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    try:
+        log_dir = Path.home() / ".jarvis" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(log_dir / "wake_word.log", encoding="utf-8")
+        fh.setFormatter(fmt)
+        log.addHandler(fh)
+    except Exception:
+        pass
+    if to_stderr:
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setFormatter(fmt)
+        log.addHandler(sh)
+    if not log.handlers:
+        log.addHandler(logging.NullHandler())
 
 
 class WakeWordListener:
-    """Background listener for the 'Hello Jarvis' wake word."""
+    """Background listener for 'Hey / Hello Jarvis'."""
+
+    CHUNK_SEC = 0.1            # audio is processed in 100 ms slices
+    PREROLL_CHUNKS = 3         # keep 0.3 s before speech starts so "Hey" isn't clipped
+    END_SILENCE_CHUNKS = 6     # 0.6 s of silence ends an utterance
+    MAX_UTTERANCE_CHUNKS = 40  # never buffer more than 4 s
+    MIN_VOICED_CHUNKS = 3      # ignore clicks / bumps shorter than 0.3 s
+    COOLDOWN_SEC = 5.0         # ignore wake words right after a trigger
+
+    # Whisper-tiny/base often mishear the name; these are accepted too.
+    _ALIASES = {"travis", "gervais", "gervas", "jarvas", "jarvice"}
 
     def __init__(
         self,
         config: Optional[dict] = None,
         on_wake_callback: Optional[Callable[[], None]] = None,
         sample_rate: int = 16000,
-        energy_threshold: float = 350.0,
-        model_name: str = "tiny",
+        energy_threshold: float = 350.0,   # kept for API compatibility (initial value only)
+        model_name: str = "base",
     ):
         self.config = config or {}
         self.sample_rate = sample_rate
         self.energy_threshold = energy_threshold
-        self.model_name = self.config.get("wake_word_model", model_name)
+        self.model_name = self.config.get("wake_word_model") or model_name
+        self.language = self.config.get("wake_word_language", "en")
+        self.prompt = self.config.get("wake_word_prompt", "Hey Jarvis.")
+        self.min_energy = float(self.config.get("wake_word_min_energy", 120.0))
+        self.match_threshold = float(self.config.get("wake_word_match_threshold", 0.75))
         self.on_wake_callback = on_wake_callback
 
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._proc: Optional[subprocess.Popen] = None
         self._whisper_model = None
+        self._model_lock = threading.Lock()
+        self._model_retry_at = 0.0
         self._lock = threading.Lock()
+        self._is_processing = False
+        self._cached_cmd: Optional[List[str]] = None
+        self._muted_until = 0.0
+        self._last_trigger = 0.0
+
+        _setup_logging()
+
+    # ------------------------------------------------------------------ env
 
     def _get_desktop_env(self) -> dict:
-        """Ensure session environment variables are set for Wayland/X11 and DBus."""
+        """Make sure a service/background process can talk to the desktop session."""
         env = dict(os.environ)
         uid = os.getuid()
-
-        if not env.get("XDG_RUNTIME_DIR"):
-            env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
-
-        if not env.get("DBUS_SESSION_BUS_ADDRESS"):
-            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{uid}/bus"
-
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
         if not env.get("DISPLAY"):
             env["DISPLAY"] = ":0"
-
-        if not env.get("WAYLAND_DISPLAY"):
-            if os.path.exists(f"/run/user/{uid}/wayland-0"):
-                env["WAYLAND_DISPLAY"] = "wayland-0"
-
-        if not env.get("XDG_CURRENT_DESKTOP"):
-            env["XDG_CURRENT_DESKTOP"] = "GNOME"
-
+        if not env.get("WAYLAND_DISPLAY") and os.path.exists(f"/run/user/{uid}/wayland-0"):
+            env["WAYLAND_DISPLAY"] = "wayland-0"
+        env.setdefault("XDG_CURRENT_DESKTOP", "GNOME")
+        # PulseAudio/PipeWire socket lives here
+        env.setdefault("PULSE_SERVER", f"unix:/run/user/{uid}/pulse/native")
         return env
 
-    def _find_audio_recorder(self) -> Optional[List[str]]:
-        """Select best working audio streaming CLI with live hardware probe."""
-        candidates = [
-            ["arecord", "-D", "plughw:0,0", "-q", "-r", str(self.sample_rate), "-c", "1", "-f", "S16_LE", "-t", "raw"],
-            ["arecord", "-D", "default", "-q", "-r", str(self.sample_rate), "-c", "1", "-f", "S16_LE", "-t", "raw"],
-            ["arecord", "-q", "-r", str(self.sample_rate), "-c", "1", "-f", "S16_LE", "-t", "raw"],
-            ["pw-record", "--rate", str(self.sample_rate), "--channels", "1", "--format", "s16", "-"],
-            ["parec", f"--rate={self.sample_rate}", "--channels=1", "--format=s16le"],
-        ]
-        # First probe candidates live to see which one actually opens without exiting
-        env = self._get_desktop_env()
-        for cand in candidates:
-            binary = cand[0]
-            if shutil.which(binary):
-                try:
-                    p = subprocess.Popen(
-                        cand,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        env=env
-                    )
-                    time.sleep(0.15)
-                    if p.poll() is None:
-                        # Alive and streaming!
-                        p.terminate()
-                        try:
-                            if p.stdout:
-                                p.stdout.close()
-                            p.wait(timeout=0.2)
-                        except Exception:
-                            pass
-                        return cand
-                    else:
-                        # Process died on start (e.g. Host is down / device busy)
-                        try:
-                            if p.stdout:
-                                p.stdout.close()
-                            p.terminate()
-                        except Exception:
-                            pass
-                except Exception:
-                    continue
+    # ---------------------------------------------------------------- audio
 
-        # Static fallback if probe did not run (e.g. in mocked test environments)
-        if shutil.which("pw-record"):
-            return ["pw-record", "--rate", str(self.sample_rate), "--channels", "1", "--format", "s16", "-"]
-        if shutil.which("arecord"):
-            return ["arecord", "-q", "-r", str(self.sample_rate), "-c", "1", "-f", "S16_LE", "-t", "raw"]
-        if shutil.which("parec"):
-            return ["parec", f"--rate={self.sample_rate}", "--channels=1", "--format=s16le"]
+    def _recorder_candidates(self) -> List[List[str]]:
+        sr = str(self.sample_rate)
+        return [
+            # PulseAudio / PipeWire-pulse: follows the *default input* chosen in system settings
+            ["parec", f"--rate={sr}", "--channels=1", "--format=s16le"],
+            ["arecord", "-D", "default", "-q", "-r", sr, "-c", "1", "-f", "S16_LE", "-t", "raw"],
+            ["pw-record", "--rate", sr, "--channels", "1", "--format", "s16", "-"],
+            ["arecord", "-q", "-r", sr, "-c", "1", "-f", "S16_LE", "-t", "raw"],
+            # hard-coded hardware card last: card 0 is often HDMI / has no capture
+            ["arecord", "-D", "plughw:0,0", "-q", "-r", sr, "-c", "1", "-f", "S16_LE", "-t", "raw"],
+        ]
+
+    def _find_audio_recorder(self) -> Optional[List[str]]:
+        """Return the first recorder command that actually starts and keeps running."""
+        env = self._get_desktop_env()
+        for cand in self._recorder_candidates():
+            if not shutil.which(cand[0]):
+                continue
+            try:
+                p = subprocess.Popen(cand, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+                time.sleep(0.3)
+                alive = p.poll() is None
+                try:
+                    p.terminate()
+                    if p.stdout:
+                        p.stdout.close()
+                    p.wait(timeout=0.5)
+                except Exception:
+                    pass
+                if alive:
+                    return cand
+                log.debug("recorder %s exited immediately", cand[0])
+            except Exception as e:
+                log.debug("recorder %s failed: %s", cand[0], e)
+
+        # static fallback (e.g. when probing is impossible)
+        for name in ("parec", "pw-record", "arecord"):
+            if shutil.which(name):
+                for cand in self._recorder_candidates():
+                    if cand[0] == name:
+                        return cand
         return None
 
+    # -------------------------------------------------------------- whisper
+
     def _load_whisper_model(self):
-        """Lazily load the lightweight Whisper model."""
-        if self._whisper_model is None:
+        """Load Whisper once. Failures are LOGGED (they used to be swallowed silently)."""
+        if self._whisper_model is not None:
+            return self._whisper_model
+        with self._model_lock:
+            if self._whisper_model is not None:
+                return self._whisper_model
+            if time.time() < self._model_retry_at:
+                return None
             try:
                 import whisper
+                log.info("Loading Whisper model '%s' (first run downloads it - needs internet)...", self.model_name)
+                t0 = time.time()
                 self._whisper_model = whisper.load_model(self.model_name)
-            except Exception as e:
-                pass
+                log.info("Whisper model ready in %.1fs", time.time() - t0)
+            except Exception:
+                log.exception("Could not load Whisper ('pip install openai-whisper' in the SAME venv the "
+                              "service uses; first run also needs internet to download the model)")
+                self._model_retry_at = time.time() + 30
         return self._whisper_model
 
+    def _transcribe(self, audio_int16: np.ndarray) -> str:
+        model = self._load_whisper_model()
+        if model is None:
+            return ""
+        audio = audio_int16.astype(np.float32) / 32768.0
+        # Quiet laptop mics: normalise so Whisper gets a healthy signal (cap gain at 20x)
+        peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+        if 0.0 < peak < 0.5:
+            audio = audio * min(0.5 / peak, 20.0)
+        # Pass the array directly: no temp wav file and NO ffmpeg dependency.
+        result = model.transcribe(
+            audio,
+            fp16=False,
+            language=self.language,
+            initial_prompt=self.prompt or None,
+            condition_on_previous_text=False,
+            temperature=0.0,
+        )
+        # Drop Whisper hallucinations on noise (it loves to echo the prompt)
+        segs = result.get("segments") or []
+        if segs and all(s.get("no_speech_prob", 0) > 0.6 and s.get("avg_logprob", 0) < -1.0 for s in segs):
+            log.debug("ignored likely hallucination: %r", result.get("text"))
+            return ""
+        return (result.get("text") or "").strip()
+
+    # ------------------------------------------------------------- matching
+
     def is_wake_phrase(self, text: str) -> bool:
-        """Check if transcribed text contains the wake word."""
+        """True if the transcript contains 'jarvis' (tolerating common mishearings)."""
         if not text:
             return False
-        clean = re.sub(r"[?!.,;:~_`'\"()]+", " ", text.lower()).strip()
-        wake_patterns = [
-            r"\b(hello|hey|ok|hi|sun|suno|arre|haan|play|yo)?\s*(jarvis|jervis|jarvus|service)\b",
-            r"\b(jarvis|jervis|jarvus)\b",
-            r"जार्विस|जारविस|हलो|हेलो",
-        ]
-        return any(re.search(pat, clean) for pat in wake_patterns)
+        if re.search(r"जार्?विस|जर्विस|जारविस", text):  # check raw text: Devanagari marks aren't \w
+            return True
+        clean = re.sub(r"[^\w\s]", " ", text.lower())
+        words = clean.split()
+        # also try adjacent words glued together ("jar this" -> "jarthis")
+        candidates = words + [a + b for a, b in zip(words, words[1:])]
+        for w in candidates:
+            if not 4 <= len(w) <= 9:
+                continue
+            if w in self._ALIASES:
+                return True
+            if difflib.SequenceMatcher(None, w, "jarvis").ratio() >= self.match_threshold:
+                return True
+        return False
+
+    # -------------------------------------------------------------- trigger
+
+    def _jarvis_cli_running(self) -> bool:
+        try:
+            import psutil
+        except ImportError:
+            return False
+        me = os.getpid()
+        for p in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                cmd = p.info.get("cmdline") or []
+                if p.info["pid"] == me or any("wake_word" in c for c in cmd):
+                    continue
+                is_cli_script = any(c.endswith("cli.py") for c in cmd) and any("jarvis" in c.lower() for c in cmd)
+                is_cli_bin = any(os.path.basename(c) in ("jarvis", "jarvis-cli") for c in cmd)
+                if is_cli_script or is_cli_bin:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _first_name(self) -> str:
+        name = (self.config.get("user_name") or "").strip()
+        return name.split()[0] if name else ""
 
     def trigger_wake(self):
-        """Action when wake word is detected: focus or launch Jarvis terminal."""
+        """Wake word heard: focus the Jarvis terminal, or open a new one."""
         env = self._get_desktop_env()
-        user_name = self.config.get("user_name", "Mohit")
-        first_name = user_name.strip().split()[0] if user_name else "Mohit"
+        first = self._first_name()
+        self._last_trigger = time.time()
+        log.info("WAKE WORD DETECTED")
 
-        # 1. Custom callback if provided
         if self.on_wake_callback:
             try:
                 self.on_wake_callback()
             except Exception:
-                pass
+                log.exception("on_wake_callback failed")
 
-        # 2. Check if a Jarvis terminal window is already running
+        # 1) X11 / XWayland: focus an existing window with 'jarvis' in its title
         focused = False
         if shutil.which("wmctrl"):
             try:
@@ -167,73 +280,84 @@ class WakeWordListener:
                         if "jarvis" in line.lower():
                             parts = line.split()
                             if parts:
-                                win_id = parts[0]
-                                subprocess.run(["wmctrl", "-ia", win_id], timeout=2, env=env)
+                                subprocess.run(["wmctrl", "-ia", parts[0]], timeout=2, env=env)
                                 focused = True
                                 break
             except Exception:
-                pass
+                log.debug("wmctrl focus failed", exc_info=True)
 
-        # 3. GNOME Shell DBus window activate fallback (Wayland native)
+        # 2) GNOME Shell Eval. NOTE: blocked on GNOME >= 41, so only trust it if it says "(true".
         if not focused and shutil.which("gdbus"):
             try:
-                eval_js = 'global.display.get_tab_list().forEach(w => { if (w.get_title().toLowerCase().includes("jarvis")) w.activate(global.get_current_time()); })'
-                subprocess.run(
+                js = ('global.display.get_tab_list(0, null).forEach(w => { if (w.get_title()'
+                      '.toLowerCase().includes("jarvis")) w.activate(global.get_current_time()); })')
+                res = subprocess.run(
                     ["gdbus", "call", "--session", "--dest", "org.gnome.Shell",
-                     "--object-path", "/org/gnome/Shell",
-                     "--method", "org.gnome.Shell.Eval", eval_js],
-                    capture_output=True, timeout=2, env=env
+                     "--object-path", "/org/gnome/Shell", "--method", "org.gnome.Shell.Eval", js],
+                    capture_output=True, text=True, timeout=2, env=env,
                 )
+                out = getattr(res, "stdout", "") or ""
+                focused = isinstance(out, str) and out.strip().startswith("(true")
             except Exception:
-                pass
+                log.debug("gdbus focus failed", exc_info=True)
 
-        # 4. If no existing window was focused, launch a new terminal running Jarvis
+        # 3) Not focused. If Jarvis is already running, do NOT spawn another copy.
+        if not focused and self._jarvis_cli_running():
+            log.info("Jarvis CLI already running (window can't be focused on Wayland) - not spawning another")
+            if shutil.which("notify-send"):
+                try:
+                    subprocess.run(["notify-send", "Jarvis", "I'm listening - switch to the Jarvis terminal"],
+                                   timeout=2, env=env)
+                except Exception:
+                    pass
+            focused = True
+
+        # 4) Launch a new terminal running Jarvis
         if not focused:
-            pkg_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-            python_bin = os.path.join(pkg_root, "venv", "bin", "python")
-            if not os.path.exists(python_bin):
-                python_bin = sys.executable
+            self._launch_terminal(env)
 
-            cli_script = os.path.join(pkg_root, "cli.py")
-            cmd_str = f"cd '{pkg_root}' && '{python_bin}' '{cli_script}'; exec bash"
+        self.speak_greeting(f"Hello {first}, I am listening" if first else "Yes, I am listening")
 
-            if shutil.which("gnome-terminal"):
-                subprocess.Popen(
-                    ["gnome-terminal", "--title=jarvis", "--", "bash", "-c", cmd_str],
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
-                )
-            elif shutil.which("kitty"):
-                subprocess.Popen(
-                    ["kitty", "--title", "jarvis", "bash", "-c", cmd_str],
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
-                )
-            elif shutil.which("x-terminal-emulator"):
-                subprocess.Popen(
-                    ["x-terminal-emulator", "-title", "jarvis", "-e", f"bash -c \"{cmd_str}\""],
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
-                )
+    def _launch_terminal(self, env: dict):
+        pkg_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        python_bin = os.path.join(pkg_root, "venv", "bin", "python")
+        if not os.path.exists(python_bin):
+            python_bin = sys.executable
+        cli_script = os.path.join(pkg_root, "cli.py")
+        # the printf keeps 'jarvis' in the window title so wmctrl can find it later
+        cmd_str = (f"printf '\\033]0;jarvis\\007'; cd '{pkg_root}' && '{python_bin}' '{cli_script}'; exec bash")
+        quiet = dict(env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        # 5. Spoken greeting
-        self.speak_greeting(f"Hello {first_name}, I am listening")
+        launchers = [
+            ("gnome-terminal", ["gnome-terminal", "--title=jarvis", "--", "bash", "-c", cmd_str]),
+            ("kitty", ["kitty", "--title", "jarvis", "bash", "-c", cmd_str]),
+            ("konsole", ["konsole", "-e", "bash", "-c", cmd_str]),
+            ("xfce4-terminal", ["xfce4-terminal", "--title=jarvis", "-e", f"bash -c \"{cmd_str}\""]),
+            ("alacritty", ["alacritty", "--title", "jarvis", "-e", "bash", "-c", cmd_str]),
+            ("x-terminal-emulator", ["x-terminal-emulator", "-e", "bash", "-c", cmd_str]),
+            ("xterm", ["xterm", "-T", "jarvis", "-e", "bash", "-c", cmd_str]),
+        ]
+        for binary, argv in launchers:
+            if shutil.which(binary):
+                try:
+                    subprocess.Popen(argv, **quiet)
+                    log.info("Launched Jarvis in %s", binary)
+                    return
+                except Exception:
+                    log.exception("Could not launch %s", binary)
+        log.error("No supported terminal emulator found to launch Jarvis")
 
     def speak_greeting(self, message: str):
-        """Speak brief confirmation in background thread."""
+        """Speak a short confirmation (in a thread). Mic is muted meanwhile so Jarvis can't hear itself."""
+        self._muted_until = time.time() + 4.0
+
         def _speak():
-            # 1. Native Speech Dispatcher (most reliable on Ubuntu Linux)
             if shutil.which("spd-say"):
                 try:
-                    subprocess.run(["spd-say", "-y", "en", message], timeout=4)
+                    subprocess.run(["spd-say", "-w", "-y", "en", message], timeout=6)
                     return
                 except Exception:
                     pass
-
-            # 2. pyttsx3 fallback
             try:
                 import pyttsx3
                 engine = pyttsx3.init()
@@ -242,105 +366,144 @@ class WakeWordListener:
                 return
             except Exception:
                 pass
-
-            # 3. espeak fallback
             if shutil.which("espeak"):
                 try:
-                    subprocess.run(["espeak", message], timeout=3)
+                    subprocess.run(["espeak", message], timeout=4)
                     return
                 except Exception:
                     pass
-
-            # 4. Terminal bell beep
             try:
                 sys.stdout.write("\a")
                 sys.stdout.flush()
             except Exception:
                 pass
 
-        t = threading.Thread(target=_speak, daemon=True)
-        t.start()
+        threading.Thread(target=_speak, daemon=True, name="WakeGreeting").start()
+
+    # ---------------------------------------------------------- listen loop
 
     def _listen_loop(self):
-        """Continuous background audio stream and keyword detector with auto-recovery."""
-        chunk_seconds = 0.5
-        bytes_per_sample = 2  # S16_LE (16-bit)
-        chunk_bytes = int(self.sample_rate * chunk_seconds * bytes_per_sample)
-        max_chunks = int(3.0 / chunk_seconds)  # Max ~3 seconds buffer
+        chunk_bytes = int(self.sample_rate * self.CHUNK_SEC) * 2  # S16_LE
         env = self._get_desktop_env()
 
         while self._running:
-            record_cmd = self._find_audio_recorder()
-            if not record_cmd:
-                time.sleep(1.5)
+            cmd = self._cached_cmd or self._find_audio_recorder()
+            if not cmd:
+                log.warning("No working audio recorder (install pulseaudio-utils / alsa-utils / pipewire). Retrying...")
+                time.sleep(5)
                 continue
+            try:
+                self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                              bufsize=chunk_bytes * 8, env=env)
+            except Exception:
+                log.exception("Could not start recorder %s", cmd)
+                self._cached_cmd = None
+                time.sleep(2)
+                continue
+
+            log.info("Listening via: %s", " ".join(cmd))
+            started = time.time()
+            self._consume_stream(self._proc, chunk_bytes, skip_wav_header=(cmd[0] == "pw-record"))
 
             try:
-                self._proc = subprocess.Popen(
-                    record_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    bufsize=chunk_bytes * 4,
-                    env=env
-                )
+                self._proc.terminate()
             except Exception:
-                time.sleep(1.5)
+                pass
+            self._proc = None
+            # Stream died quickly -> re-probe next time; stayed up a while -> reuse the same command
+            self._cached_cmd = cmd if time.time() - started > 10 else None
+            if self._running:
+                log.warning("Audio stream ended; restarting in 1s")
+                time.sleep(1)
+
+    def _consume_stream(self, proc: subprocess.Popen, chunk_bytes: int, skip_wav_header: bool = False):
+        if skip_wav_header:
+            head = proc.stdout.read(44)  # pw-record to stdout prepends a WAV header
+            if not head.startswith(b"RIFF"):
+                log.debug("pw-record: no WAV header found")
+
+        preroll = deque(maxlen=self.PREROLL_CHUNKS)
+        speech: List[np.ndarray] = []
+        active = False
+        silent = 0
+        voiced = 0
+        floor: Optional[float] = None
+        calib: List[float] = []
+        dead_chunks = 0
+        last_report = time.time()
+        level_acc: List[float] = []
+
+        while self._running and proc.poll() is None:
+            raw = proc.stdout.read(chunk_bytes)
+            if not raw or len(raw) < chunk_bytes:
+                break  # EOF -> recorder died
+
+            samples = np.frombuffer(raw, dtype=np.int16)
+            rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
+            level_acc.append(rms)
+
+            # Mic-is-dead detection (muted / wrong source): total digital silence
+            dead_chunks = dead_chunks + 1 if rms < 0.5 else 0
+            if dead_chunks == 50:
+                log.warning("Microphone delivers pure silence for 5s - it is muted or the wrong input is selected")
+
+            # Periodic level report so you can SEE what the mic is doing
+            if time.time() - last_report > 60:
+                log.info("mic level: avg rms=%.0f max=%.0f  noise floor=%.0f  trigger threshold=%.0f",
+                         np.mean(level_acc), np.max(level_acc), floor or 0, self.energy_threshold)
+                level_acc.clear()
+                last_report = time.time()
+
+            # Ignore audio while Jarvis is speaking / right after a trigger
+            if time.time() < self._muted_until:
+                speech, active, silent, voiced = [], False, 0, 0
+                preroll.clear()
                 continue
 
-            speech_buffer = []
-            is_speech_active = False
-            silent_count = 0
-            calibration_chunks = []
+            # Initial 1s calibration of the room noise floor
+            if floor is None:
+                calib.append(rms)
+                if len(calib) >= 10:
+                    floor = min(float(np.mean(calib)), 2000.0)
+                    self.energy_threshold = max(self.min_energy, floor * 2.5)
+                    log.info("calibrated: noise floor=%.0f -> speech threshold=%.0f", floor, self.energy_threshold)
+                preroll.append(samples)
+                continue
 
-            while self._running and self._proc and self._proc.poll() is None:
-                raw = self._proc.stdout.read(chunk_bytes)
-                if not raw or len(raw) < chunk_bytes:
-                    time.sleep(0.05)
-                    continue
+            threshold = max(self.min_energy, floor * 2.5)
+            self.energy_threshold = threshold
 
-                # Convert to numpy int16 array
-                samples = np.frombuffer(raw, dtype=np.int16)
-                rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
+            if not active:
+                if rms >= threshold:
+                    active = True
+                    silent = 0
+                    voiced = 1
+                    speech = list(preroll) + [samples]
+                else:
+                    floor = 0.98 * floor + 0.02 * rms  # slowly track ambient noise
+                    preroll.append(samples)
+                continue
 
-                # Dynamic calibration during first 1.5s
-                if len(calibration_chunks) < 3:
-                    calibration_chunks.append(rms)
-                    if len(calibration_chunks) == 3:
-                        avg_ambient = float(np.mean(calibration_chunks))
-                        calibrated_thresh = max(200.0, min(1200.0, avg_ambient * 2.2))
-                        self.energy_threshold = calibrated_thresh
-
-                if rms >= self.energy_threshold:
-                    is_speech_active = True
-                    silent_count = 0
-                    speech_buffer.append(samples)
-                elif is_speech_active:
-                    speech_buffer.append(samples)
-                    silent_count += 1
-
-                    # If silence for 0.8s or buffer reaches max, process phrase
-                    if silent_count >= 2 or len(speech_buffer) >= max_chunks:
-                        full_audio = np.concatenate(speech_buffer)
-                        speech_buffer = []
-                        is_speech_active = False
-                        silent_count = 0
-
-                        # Asynchronous non-blocking transcription
-                        self._async_process_audio(full_audio)
-
-            if self._proc:
-                try:
-                    self._proc.terminate()
-                except Exception:
-                    pass
-                self._proc = None
-
-            if self._running:
-                time.sleep(1.0)
+            speech.append(samples)
+            if rms >= threshold:
+                silent = 0
+                voiced += 1
+            else:
+                silent += 1
+            if silent >= self.END_SILENCE_CHUNKS or len(speech) >= self.MAX_UTTERANCE_CHUNKS:
+                audio = np.concatenate(speech)
+                n_voiced = voiced
+                speech, active, silent, voiced = [], False, 0, 0
+                preroll.clear()
+                if n_voiced >= self.MIN_VOICED_CHUNKS:
+                    self._async_process_audio(audio)
+                else:
+                    log.debug("ignored short noise burst (%d chunks)", n_voiced)
 
     def _async_process_audio(self, audio_data: np.ndarray):
-        """Transcribe speech in background worker thread so audio capture stream is never paused."""
-        if getattr(self, "_is_processing", False):
+        """Transcribe off-thread so the audio stream is never paused."""
+        if self._is_processing:
+            log.debug("busy transcribing, dropped one utterance")
             return
         self._is_processing = True
 
@@ -353,56 +516,31 @@ class WakeWordListener:
         threading.Thread(target=_worker, daemon=True, name="WakeWordWorker").start()
 
     def _process_audio_chunk(self, audio_data: np.ndarray):
-        """Transcribe speech buffer and trigger on wake word match."""
-        model = self._load_whisper_model()
-        if not model:
-            return
-
-        # Normalize int16 to float32 between -1.0 and 1.0
-        float_audio = audio_data.astype(np.float32) / 32768.0
-
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            wav_path = f.name
-
         try:
-            if _HAS_SOUNDFILE:
-                sf.write(wav_path, float_audio, self.sample_rate)
-            else:
-                import wave
-                with wave.open(wav_path, "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(self.sample_rate)
-                    wf.writeframes(audio_data.tobytes())
-
-            # Fast Whisper transcription with automatic language / accent detection
-            result = model.transcribe(wav_path, fp16=False, language=None)
-            text = result.get("text", "").strip()
-
-            if text and self.is_wake_phrase(text):
-                self.trigger_wake()
+            text = self._transcribe(audio_data)
         except Exception:
-            pass
-        finally:
-            if os.path.exists(wav_path):
-                try:
-                    os.remove(wav_path)
-                except Exception:
-                    pass
+            log.exception("Transcription failed")
+            return
+        if not text:
+            return
+        matched = self.is_wake_phrase(text)
+        log.info("heard: %r  -> %s", text, "WAKE" if matched else "no match")
+        if matched and time.time() - self._last_trigger > self.COOLDOWN_SEC:
+            self.trigger_wake()
+
+    # ---------------------------------------------------------- start / stop
 
     def start(self):
-        """Start wake word listener in a background daemon thread."""
         with self._lock:
             if self._running:
                 return
             self._running = True
-            # Preload Whisper model asynchronously in background
             threading.Thread(target=self._load_whisper_model, daemon=True, name="WhisperPreload").start()
             self._thread = threading.Thread(target=self._listen_loop, daemon=True, name="JarvisWakeWordListener")
             self._thread.start()
+            log.info("Wake word listener started (model=%s, language=%s)", self.model_name, self.language)
 
     def stop(self):
-        """Stop background listener."""
         with self._lock:
             self._running = False
             if self._proc:
@@ -419,13 +557,148 @@ class WakeWordListener:
         return self._running and bool(self._thread and self._thread.is_alive())
 
 
+# ---------------------------------------------------------------- diagnose
+
+def _read_seconds(cmd: List[str], seconds: float, env: dict, sample_rate: int) -> np.ndarray:
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    want = int(seconds * sample_rate) * 2
+    buf = b""
+    t0 = time.time()
+    try:
+        while len(buf) < want and time.time() - t0 < seconds + 3:
+            data = p.stdout.read(min(3200, want - len(buf)))
+            if not data:
+                break
+            buf += data
+    finally:
+        p.terminate()
+    err = b""
+    try:
+        err = p.stderr.read() or b""
+    except Exception:
+        pass
+    if cmd[0] == "pw-record" and buf.startswith(b"RIFF"):
+        buf = buf[44:]
+    if not buf:
+        raise RuntimeError(f"{cmd[0]} produced no audio. stderr: {err.decode(errors='ignore').strip()[:300]}")
+    return np.frombuffer(buf[: len(buf) // 2 * 2], dtype=np.int16)
+
+
+def diagnose() -> int:
+    _setup_logging(to_stderr=False)
+    ok = lambda s: print(f"  [ OK ] {s}")
+    bad = lambda s: print(f"  [FAIL] {s}")
+    info = lambda s: print(f"  [ .. ] {s}")
+    cfg = {}
+    try:
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+        from core.config import load_config
+        cfg = load_config()
+    except Exception as e:
+        info(f"could not load Jarvis config ({e}); using defaults")
+    l = WakeWordListener(config=cfg)
+    problems = 0
+
+    print("\n1. Python packages")
+    try:
+        import whisper  # noqa: F401
+        ok("openai-whisper importable")
+    except Exception as e:
+        bad(f"whisper not importable in THIS python ({sys.executable}): {e}")
+        problems += 1
+
+    print("\n2. Microphone tools")
+    found = [c for c in ("parec", "arecord", "pw-record") if shutil.which(c)]
+    if found:
+        ok("found: " + ", ".join(found))
+    else:
+        bad("none of parec / arecord / pw-record installed  ->  sudo apt install pulseaudio-utils alsa-utils")
+        return 1
+
+    print("\n3. Which recorder works")
+    cmd = l._find_audio_recorder()
+    if not cmd:
+        bad("every recorder exited immediately (mic busy / no input device). Check Settings > Sound > Input")
+        return 1
+    ok("using: " + " ".join(cmd))
+
+    print("\n4. Mic level  -  stay SILENT for 2 seconds...")
+    env = l._get_desktop_env()
+    try:
+        quiet = _read_seconds(cmd, 2, env, l.sample_rate)
+        floor = float(np.sqrt(np.mean(quiet.astype(np.float32) ** 2)))
+        ok(f"room noise rms = {floor:.0f}")
+        if floor < 0.5:
+            bad("pure digital silence: mic is muted or the wrong input device is selected")
+            problems += 1
+    except Exception as e:
+        bad(str(e))
+        return 1
+
+    print("\n5. Now say  'Hey Jarvis'  (recording 4 seconds)...")
+    time.sleep(0.5)
+    try:
+        clip = _read_seconds(cmd, 4, env, l.sample_rate)
+    except Exception as e:
+        bad(str(e))
+        return 1
+    peak_rms = max(float(np.sqrt(np.mean(clip[i:i + 1600].astype(np.float32) ** 2)))
+                   for i in range(0, len(clip) - 1600, 1600))
+    thr = max(l.min_energy, floor * 2.5)
+    ok(f"loudest 100ms rms = {peak_rms:.0f}   (trigger threshold would be {thr:.0f})")
+    if peak_rms < thr:
+        bad("your voice is below the trigger threshold -> raise mic volume, or set "
+            "'wake_word_min_energy' lower in ~/.jarvis/config.json")
+        problems += 1
+
+    print(f"\n6. Whisper ('{l.model_name}') transcription")
+    try:
+        t0 = time.time()
+        text = l._transcribe(clip)
+        ok(f"Whisper heard: {text!r}  ({time.time() - t0:.1f}s)")
+        if l.is_wake_phrase(text):
+            ok("MATCHES the wake word - detection works")
+        else:
+            bad("did not match 'jarvis'. Try the 'base' or 'small' model (config: wake_word_model)")
+            problems += 1
+    except Exception as e:
+        bad(f"transcription failed: {e!r}")
+        problems += 1
+
+    print("\n7. Terminal launch")
+    for t in ("gnome-terminal", "kitty", "konsole", "xfce4-terminal", "alacritty", "xterm"):
+        if shutil.which(t):
+            ok(f"terminal available: {t}")
+            break
+    else:
+        bad("no supported terminal emulator found")
+        problems += 1
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        info("Wayland session: window focusing is limited, Jarvis will not spawn duplicate terminals")
+
+    print("\nRESULT:", "all checks passed" if not problems else f"{problems} problem(s) found - fix the [FAIL] lines above")
+    return 1 if problems else 0
+
+
 if __name__ == "__main__":
-    print("Jarvis Wake Word Listener running. Say 'Hello Jarvis' to open terminal...")
-    listener = WakeWordListener()
+    if "--diagnose" in sys.argv:
+        sys.exit(diagnose())
+
+    _setup_logging(to_stderr=True)
+    cfg = {}
+    try:
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+        from core.config import load_config
+        cfg = load_config()
+    except Exception as e:
+        log.warning("Could not load Jarvis config: %s", e)
+
+    listener = WakeWordListener(config=cfg)
     listener.start()
+    print("Jarvis wake word listener running. Say 'Hey Jarvis'. Ctrl+C to stop.")
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        print("\nStopping listener...")
+        print("\nStopping...")
         listener.stop()

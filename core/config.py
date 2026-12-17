@@ -32,7 +32,7 @@ DEFAULT_CONFIG = {
     "assistant_name": "Jarvis",
     "wake_word": "hello jarvis",
     "enable_wake_word": False,
-    "wake_word_model": "tiny",
+    "wake_word_model": "base",
     "hardware_adaptive": True,
     "hardware_profile": None,
     "device": "cpu",

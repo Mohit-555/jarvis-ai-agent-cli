@@ -162,10 +162,26 @@ class JarvisCLI:
         if self.config.get("enable_wake_word", False):
             try:
                 from voice.wake_word import WakeWordListener
-                self._wake_listener = WakeWordListener(config=self.config)
+                self._wake_listener = WakeWordListener(
+                    config=self.config,
+                    on_wake_callback=self._on_wake_callback
+                )
                 self._wake_listener.start()
             except Exception:
                 pass
+
+    def _on_wake_callback(self):
+        user_name = (self.config.get("user_name") or "").strip()
+        greeting = f"Hello {user_name}, I am listening! How can I help you?" if user_name else "Yes, I am listening! How can I help you?"
+        self._print_inline(
+            f"\n🎙️ [bold cyan]Jarvis:[/bold cyan] [bold green]{greeting}[/bold green]",
+            style=P["success"]
+        )
+        try:
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+        except Exception:
+            pass
 
     # ── Setup ────────────────────────────────────────────────────────────────
 
@@ -479,32 +495,19 @@ class JarvisCLI:
                 self.config["enable_wake_word"] = True
                 save_config(self.config)
 
-                def _on_wake_in_cli():
-                    user_name = self.config.get("user_name", "Mohit")
-                    self._print_inline(
-                        f"\n🎙️ [bold cyan]Jarvis:[/bold cyan] [bold green]Hello {user_name}, I am listening! How can I help you?[/bold green]",
-                        style=P["success"]
-                    )
-                    try:
-                        import sys
-                        sys.stdout.write("\a")
-                        sys.stdout.flush()
-                    except Exception:
-                        pass
-
                 if not hasattr(self, "_wake_listener") or self._wake_listener is None:
                     try:
                         from voice.wake_word import WakeWordListener
                         self._wake_listener = WakeWordListener(
                             config=self.config,
-                            on_wake_callback=_on_wake_in_cli
+                            on_wake_callback=self._on_wake_callback
                         )
                         self._wake_listener.start()
                     except Exception as e:
                         self._print_inline(f"Could not start wake word listener: {e}", style=P["error"])
                         return None
                 else:
-                    self._wake_listener.on_wake_callback = _on_wake_in_cli
+                    self._wake_listener.on_wake_callback = self._on_wake_callback
                     if not self._wake_listener.is_alive():
                         self._wake_listener.start()
                 self._print_inline("🎙️ Wake word active! Say 'Hello Jarvis' to focus or speak.", style=P["success"])
